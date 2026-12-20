@@ -183,10 +183,7 @@ impl IntegrityWatchdog {
             return true;
         }
         let beats = self.heartbeat_count.load(Ordering::Acquire);
-        if beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed {
-            return true;
-        }
-        false
+        beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed
     }
 }
 
