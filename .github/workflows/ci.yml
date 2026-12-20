@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows-test:
+    runs-on: windows-latest
+    env:
+      KIWI_ALLOW_DEV_ATTEST_SECRET: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit, proc-macro, and adversarial tests
+        run: cargo test --workspace --all-targets
+      - name: Verify release build with injected attestation secret
+        shell: pwsh
+        run: |
+          $env:KIWI_VM_ATTEST_SECRET_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          cargo check --workspace --release

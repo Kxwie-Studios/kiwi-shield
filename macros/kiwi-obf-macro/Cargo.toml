@@ -1,0 +1,15 @@
+[package]
+name = "kiwi-obf-macro"
+version = "1.0.0"
+edition = "2021"
+authors = ["Lukas Seidl <lukas.seidl1304@icloud.com>"]
+license = "MIT"
+description = "Proc-macro attribute for per-build control-flow flattening and opaque predicates"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
