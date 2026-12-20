@@ -5,8 +5,8 @@ use rand::RngCore;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const VAULT_SECTION_NAME: &[u8; 8] = b".kwsec\0\0";
-pub const VAULT_WIRE_MAGIC: &[u8; 8] = b"KWSVLT1!";
+pub const VAULT_SECTION_NAME: &[u8; 8] = &crate::shield_gen::SHIELD_VAULT_SECTION;
+pub const VAULT_WIRE_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_VAULT_MAGIC;
 pub const VAULT_VERSION: u32 = 1;
 pub const VAULT_HEADER_LEN: usize = 128;
 
@@ -93,7 +93,7 @@ pub fn open_vault_blob(
     if blob.len() < VAULT_HEADER_LEN + 16 {
         return Err(VaultError::MalformedEnvelope);
     }
-    let expected_magic = crate::obf_bytes!(*b"KWSVLT1!");
+    let expected_magic = crate::obf_bytes!(crate::shield_gen::SHIELD_VAULT_MAGIC);
     if blob[0..8] != expected_magic[..] {
         return Err(VaultError::MalformedEnvelope);
     }
@@ -170,7 +170,7 @@ pub fn read_live_kwsec_section() -> Option<Vec<u8>> {
         let num_sections = u16::from_le_bytes(*(nt.add(6) as *const [u8; 2])) as usize;
         let opt_hdr_size = u16::from_le_bytes(*(nt.add(20) as *const [u8; 2])) as usize;
         let sec_table = nt.add(24 + opt_hdr_size);
-        let target_name = crate::obf_bytes!(*b".kwsec\0\0");
+        let target_name = crate::obf_bytes!(crate::shield_gen::SHIELD_VAULT_SECTION);
 
         for i in 0..num_sections {
             let sec = sec_table.add(i * 40);

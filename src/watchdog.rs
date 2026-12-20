@@ -55,7 +55,8 @@ impl IntegrityWatchdog {
             .name(thread_name.to_string())
             .spawn(move || {
                 let _ = hide_current_thread_from_debugger();
-                let mut jitter_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (expected_pe_hash[0] as u64);
+                let mut jitter_state: u64 =
+                    crate::shield_gen::WD_JITTER_SEED ^ (expected_pe_hash[0] as u64);
 
                 loop {
                     let (ref lock, ref cvar) = *stop_clone;
@@ -120,7 +121,7 @@ impl IntegrityWatchdog {
                     c_clone.store(next_chain, Ordering::Release);
 
                     jitter_state = jitter_state
-                        .wrapping_mul(6364136223846793005)
+                        .wrapping_mul(crate::shield_gen::WD_JITTER_MUL)
                         .wrapping_add(1);
                     let sleep_ms = 4000 + ((jitter_state >> 32) % 3500);
 

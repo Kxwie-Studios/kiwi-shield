@@ -1,13 +1,21 @@
+use crate::shield_gen::{
+    OBF_FB_MUL, OBF_LOC_INIT, OBF_LOC_PRIME, OBF_MUL_A, OBF_MUL_B, OBF_SHIFT_A, OBF_SHIFT_B,
+    OBF_SHIFT_C, OBF_VARIANT, OBF_WEYL,
+};
 use zeroize::Zeroizing;
 
 #[inline(always)]
 pub const fn mix_step(state: u64, idx: usize, prev_cipher: u8) -> (u64, u8) {
-    let mut z = state
-        .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        ^ ((prev_cipher as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    let next = z ^ (z >> 31);
+    let idx_term = (idx as u64).wrapping_mul(OBF_WEYL);
+    let fb_term = (prev_cipher as u64).wrapping_mul(OBF_FB_MUL);
+    let mut z = match OBF_VARIANT {
+        0 => state.wrapping_add(idx_term) ^ fb_term,
+        1 => (state ^ idx_term).wrapping_add(fb_term),
+        _ => state.wrapping_add(fb_term).rotate_left(13) ^ idx_term,
+    };
+    z = (z ^ (z >> OBF_SHIFT_A)).wrapping_mul(OBF_MUL_A);
+    z = (z ^ (z >> OBF_SHIFT_B)).wrapping_mul(OBF_MUL_B);
+    let next = z ^ (z >> OBF_SHIFT_C);
     (next, (next & 0xFF) as u8)
 }
 
@@ -20,7 +28,7 @@ pub const fn encrypt_cbc_rot<const N: usize>(input: &[u8], seed: u64, rot: u32) 
     while i < N {
         let (next_state, k) = mix_step(state, i, prev);
         state = next_state;
-        let c = input[i].rotate_left(rot) ^ k;
+        let c = input[i].rotate_left(rot).wrapping_add(k) ^ (prev.rotate_left(3));
         out[i] = c;
         prev = c;
         i += 1;
@@ -33,11 +41,14 @@ pub fn inline_decrypt_fixed<const N: usize>(
     cipher: &[u8; N],
     seed_a: u64,
     seed_b: u64,
+    seed_c: u64,
+    seed_rot: u32,
     rot: u32,
 ) -> Zeroizing<[u8; N]> {
     let sa = unsafe { core::ptr::read_volatile(&seed_a) };
     let sb = unsafe { core::ptr::read_volatile(&seed_b) };
-    let mut state = core::hint::black_box(sa ^ sb);
+    let sc = unsafe { core::ptr::read_volatile(&seed_c) };
+    let mut state = core::hint::black_box((sa.wrapping_add(sb)).rotate_right(seed_rot) ^ sc);
     let mut prev = ((state >> 8) & 0xFF) as u8;
     let mut out = Zeroizing::new([0u8; N]);
     let mut i = 0;
@@ -45,7 +56,7 @@ pub fn inline_decrypt_fixed<const N: usize>(
         let c = unsafe { core::ptr::read_volatile(&cipher[i]) };
         let (next_state, k) = mix_step(state, i, prev);
         state = core::hint::black_box(next_state);
-        out[i] = (c ^ k).rotate_right(rot);
+        out[i] = (c ^ prev.rotate_left(3)).wrapping_sub(k).rotate_right(rot);
         prev = c;
         i += 1;
     }
@@ -58,12 +69,12 @@ pub fn inline_bytes_to_zeroizing_str<const N: usize>(buf: Zeroizing<[u8; N]>) ->
     Zeroizing::new(s)
 }
 
-pub const fn fnv1a_64(s: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+pub const fn location_hash(s: &[u8]) -> u64 {
+    let mut h: u64 = OBF_LOC_INIT;
     let mut i = 0;
     while i < s.len() {
         h ^= s[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        h = h.wrapping_mul(OBF_LOC_PRIME);
         i += 1;
     }
     h
@@ -75,14 +86,18 @@ macro_rules! obf_str {
         const RAW: &[u8] = $lit.as_bytes();
         const LEN: usize = RAW.len();
         const LOC_HASH: u64 =
-            $crate::obf::fnv1a_64(concat!(file!(), ":", line!(), ":", column!()).as_bytes());
-        const SEED: u64 =
-            LOC_HASH ^ $crate::shield_gen::SHIELD_BUILD_SALT ^ 0xD1B5_4A32_D192_ED03;
-        const SEED_A: u64 = SEED ^ (LOC_HASH.rotate_left(19) | 0xA5A5_0001_5A5A_0001);
-        const SEED_B: u64 = SEED ^ SEED_A;
+            $crate::obf::location_hash(concat!(file!(), ":", line!(), ":", column!()).as_bytes());
+        const SEED: u64 = LOC_HASH
+            ^ $crate::shield_gen::SHIELD_BUILD_SALT
+            ^ $crate::shield_gen::OBF_STR_DOMAIN;
+        const SEED_ROT: u32 = (((LOC_HASH >> 5) as u32) % 53) + 5;
+        const SEED_C: u64 = LOC_HASH.rotate_left(19) ^ $crate::shield_gen::OBF_WEYL;
+        const SEED_B: u64 = LOC_HASH.rotate_right(11) ^ $crate::shield_gen::OBF_MUL_A;
+        const SEED_A: u64 = (SEED ^ SEED_C).rotate_left(SEED_ROT).wrapping_sub(SEED_B);
         const ROT: u32 = (((SEED >> 16) as u32) % 7) + 1;
         const ENC: [u8; LEN] = $crate::obf::encrypt_cbc_rot::<LEN>(RAW, SEED, ROT);
-        let plain = $crate::obf::inline_decrypt_fixed::<LEN>(&ENC, SEED_A, SEED_B, ROT);
+        let plain =
+            $crate::obf::inline_decrypt_fixed::<LEN>(&ENC, SEED_A, SEED_B, SEED_C, SEED_ROT, ROT);
         $crate::obf::inline_bytes_to_zeroizing_str::<LEN>(plain)
     }};
 }
@@ -93,14 +108,17 @@ macro_rules! obf_bytes {
         const RAW: &[u8] = &$arr;
         const LEN: usize = RAW.len();
         const LOC_HASH: u64 =
-            $crate::obf::fnv1a_64(concat!(file!(), ":", line!(), ":", column!()).as_bytes());
-        const SEED: u64 =
-            LOC_HASH ^ $crate::shield_gen::SHIELD_BUILD_SALT ^ 0x7A91_44CC_E31B_9055;
-        const SEED_A: u64 = SEED ^ (LOC_HASH.rotate_left(29) | 0x3C3C_0001_C3C3_0001);
-        const SEED_B: u64 = SEED ^ SEED_A;
+            $crate::obf::location_hash(concat!(file!(), ":", line!(), ":", column!()).as_bytes());
+        const SEED: u64 = LOC_HASH
+            ^ $crate::shield_gen::SHIELD_BUILD_SALT
+            ^ $crate::shield_gen::OBF_BYTES_DOMAIN;
+        const SEED_ROT: u32 = (((LOC_HASH >> 7) as u32) % 53) + 5;
+        const SEED_C: u64 = LOC_HASH.rotate_left(29) ^ $crate::shield_gen::OBF_WEYL;
+        const SEED_B: u64 = LOC_HASH.rotate_right(17) ^ $crate::shield_gen::OBF_MUL_B;
+        const SEED_A: u64 = (SEED ^ SEED_C).rotate_left(SEED_ROT).wrapping_sub(SEED_B);
         const ROT: u32 = (((SEED >> 24) as u32) % 7) + 1;
         const ENC: [u8; LEN] = $crate::obf::encrypt_cbc_rot::<LEN>(RAW, SEED, ROT);
-        $crate::obf::inline_decrypt_fixed::<LEN>(&ENC, SEED_A, SEED_B, ROT)
+        $crate::obf::inline_decrypt_fixed::<LEN>(&ENC, SEED_A, SEED_B, SEED_C, SEED_ROT, ROT)
     }};
 }
 
@@ -111,10 +129,14 @@ mod tests {
     #[test]
     fn obf_str_and_bytes_inline_polymorphic_roundtrip() {
         const RAW: &[u8] = b"https://api.example.com";
-        const ENC: [u8; 23] = encrypt_cbc_rot::<23>(RAW, 0x1234_5678_9ABC_DEF0, 3);
+        const SEED: u64 = 0x1234_5678_9ABC_DEF0;
+        const SEED_ROT: u32 = 17;
+        const SEED_C: u64 = 0x55AA_33CC_1122_7788;
+        const SEED_B: u64 = 0x9988_7766_5544_3322;
+        const SEED_A: u64 = (SEED ^ SEED_C).rotate_left(SEED_ROT).wrapping_sub(SEED_B);
+        const ENC: [u8; 23] = encrypt_cbc_rot::<23>(RAW, SEED, 3);
         assert_ne!(&ENC[..], RAW);
-        let dec =
-            inline_decrypt_fixed::<23>(&ENC, 0x1234_5678_0000_0000, 0x0000_0000_9ABC_DEF0, 3);
+        let dec = inline_decrypt_fixed::<23>(&ENC, SEED_A, SEED_B, SEED_C, SEED_ROT, 3);
         assert_eq!(&*dec, RAW);
 
         let s = crate::obf_str!("https://api.example.com");

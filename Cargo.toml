@@ -7,18 +7,18 @@ members = [
 
 [package]
 name = "kiwi-shield"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 authors = ["Lukas Seidl <lukas.seidl1304@icloud.com>"]
 license = "MIT"
-description = "Native Windows runtime anti-tamper, PE integrity, PEB hash API resolver, control-flow flattening, TPM DPoP, and VM-bound envelope unwrapping"
+description = "Native Windows runtime anti-tamper, PE integrity, polymorphic API hash resolver, control-flow flattening, TPM DPoP, and VM-bound envelope unwrapping"
 repository = "https://github.com/Kxwie-Studios/kiwi-shield"
 keywords = ["windows", "security", "anti-debug", "obfuscation", "integrity"]
 categories = ["os::windows-apis", "cryptography"]
 
 [dependencies]
 kiwi-obf-macro = { path = "macros/kiwi-obf-macro" }
-kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", tag = "v1.0.0" }
+kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", tag = "v1.1.0" }
 base64 = "0.22"
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
@@ -32,6 +32,9 @@ sha2 = "0.10"
 thiserror = "2.0"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[build-dependencies]
+blake3 = "1.5"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

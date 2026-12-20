@@ -1,32 +1,43 @@
+use crate::shield_gen::{
+    API_EXP_INIT, API_EXP_PRIME, API_EXP_ROT, API_FINAL_MIX, API_HASH_VARIANT, API_MOD_INIT,
+    API_MOD_PRIME, API_MOD_ROT,
+};
 use core::ffi::c_void;
 
 #[inline(always)]
+const fn hash_step(h: u64, byte: u8, prime: u64, rot: u32) -> u64 {
+    match API_HASH_VARIANT {
+        0 => (h ^ (byte as u64)).wrapping_mul(prime).rotate_left(rot),
+        1 => h.wrapping_add(byte as u64).wrapping_mul(prime) ^ (h >> 29),
+        _ => (h.rotate_left(rot) ^ (byte as u64)).wrapping_mul(prime),
+    }
+}
+
+#[inline(always)]
 pub const fn hash_module_name(bytes: &[u8], build_salt: u64) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ build_salt;
+    let mut h: u64 = API_MOD_INIT ^ build_salt;
     let mut i = 0;
     while i < bytes.len() {
         let mut b = bytes[i];
         if b >= b'A' && b <= b'Z' {
             b += 32;
         }
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        h = hash_step(h, b, API_MOD_PRIME, API_MOD_ROT);
         i += 1;
     }
-    h ^ build_salt.rotate_left(17)
+    (h ^ build_salt.rotate_left(API_MOD_ROT)).wrapping_mul(API_FINAL_MIX)
 }
 
 #[inline(always)]
 pub const fn hash_export_name(bytes: &[u8], build_salt: u64) -> u64 {
-    let salt = build_salt ^ 0xA5A5_5A5A_1357_2468;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
+    let salt = build_salt ^ API_FINAL_MIX;
+    let mut h: u64 = API_EXP_INIT ^ salt;
     let mut i = 0;
     while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        h = hash_step(h, bytes[i], API_EXP_PRIME, API_EXP_ROT);
         i += 1;
     }
-    h ^ salt.rotate_right(13)
+    (h ^ salt.rotate_right(API_EXP_ROT)).wrapping_mul(API_FINAL_MIX)
 }
 
 #[macro_export]
@@ -67,16 +78,15 @@ pub unsafe fn current_peb() -> *const u8 {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn hash_utf16_ascii_lower(slice: &[u16], build_salt: u64) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ build_salt;
+    let mut h: u64 = API_MOD_INIT ^ build_salt;
     for &ch in slice {
         let mut b = (ch & 0xFF) as u8;
         if b.is_ascii_uppercase() {
             b += 32;
         }
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        h = hash_step(h, b, API_MOD_PRIME, API_MOD_ROT);
     }
-    h ^ build_salt.rotate_left(17)
+    (h ^ build_salt.rotate_left(API_MOD_ROT)).wrapping_mul(API_FINAL_MIX)
 }
 
 /// # Safety

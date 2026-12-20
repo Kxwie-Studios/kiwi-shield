@@ -1,29 +1,57 @@
-use crate::shield_gen::SHIELD_CFF_SALT;
+use crate::shield_gen::{
+    CFF_MASK_ROT, CFF_MUL_A, CFF_MUL_B, CFF_PRED_VARIANT, CFF_WEYL, SHIELD_CFF_SALT,
+};
 
 #[inline(always)]
 pub fn opaque_always_true(x: u64) -> bool {
     let v = core::hint::black_box(x ^ SHIELD_CFF_SALT);
-    let even_prod = (v.wrapping_mul(v.wrapping_add(1)) & 1) == 0;
-    let lhs = v.wrapping_mul(v) & 7;
-    let y = v.rotate_left(13);
-    let rhs = y.wrapping_mul(y).wrapping_mul(7).wrapping_sub(1) & 7;
-    core::hint::black_box(even_prod && (lhs != rhs))
+    let ok = match CFF_PRED_VARIANT {
+        0 => {
+            let even_prod = (v.wrapping_mul(v.wrapping_add(1)) & 1) == 0;
+            let lhs = v.wrapping_mul(v) & 7;
+            let y = v.rotate_left(13);
+            let rhs = y.wrapping_mul(y).wrapping_mul(7).wrapping_sub(1) & 7;
+            even_prod && (lhs != rhs)
+        }
+        1 => {
+            let odd = v | 1;
+            let sq_ok = (odd.wrapping_mul(odd) & 7) == 1;
+            let quad = v
+                .wrapping_mul(v.wrapping_add(1))
+                .wrapping_mul(v.wrapping_add(2))
+                .wrapping_mul(v.wrapping_add(3));
+            sq_ok && ((quad & 7) == 0)
+        }
+        2 => {
+            let odd_poly = (v.wrapping_mul(v).wrapping_add(v).wrapping_add(1) & 1) == 1;
+            let sq4 = v.wrapping_mul(v) & 3;
+            odd_poly && sq4 != 2 && sq4 != 3
+        }
+        _ => {
+            let lhs = v.wrapping_mul(v) & 7;
+            let y = v.rotate_right(19);
+            let rhs = y.wrapping_mul(y).wrapping_mul(7).wrapping_sub(1) & 7;
+            let odd = v | 1;
+            (lhs != rhs) && ((odd.wrapping_mul(odd) & 7) == 1)
+        }
+    };
+    core::hint::black_box(ok)
 }
 
 #[inline(always)]
 pub fn runtime_cff_mask() -> u64 {
     let local_marker = 0u8;
     let stack_ent = (&local_marker as *const u8) as usize as u64;
-    core::hint::black_box((stack_ent.rotate_left(17) ^ SHIELD_CFF_SALT) | 1)
+    core::hint::black_box((stack_ent.rotate_left(CFF_MASK_ROT) ^ SHIELD_CFF_SALT) | 1)
 }
 
 #[inline(always)]
 pub const fn cff_state_id(seed: u64, idx: u64) -> u64 {
     let mut z = seed
         .wrapping_add(SHIELD_CFF_SALT)
-        .wrapping_add(idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        .wrapping_add(idx.wrapping_mul(CFF_WEYL));
+    z = (z ^ (z >> 30)).wrapping_mul(CFF_MUL_A);
+    z = (z ^ (z >> 27)).wrapping_mul(CFF_MUL_B);
     z ^ (z >> 31)
 }
 
@@ -34,9 +62,9 @@ macro_rules! cff_flatten {
         $( $idx:literal => $body:block ),+ $(,)?
     ) => {{
         let __cff_mask: u64 = $crate::cff::runtime_cff_mask();
-        let __cff_done: u64 = $crate::cff::cff_state_id($seed, 0xFFFF_u64);
-        let __cff_decoy_a: u64 = $crate::cff::cff_state_id($seed, 0xDEAD_1_u64);
-        let __cff_decoy_b: u64 = $crate::cff::cff_state_id($seed, 0xDEAD_2_u64);
+        let __cff_done: u64 = $crate::cff::cff_state_id($seed, $crate::shield_gen::CFF_DONE_IDX);
+        let __cff_decoy_a: u64 = $crate::cff::cff_state_id($seed, $crate::shield_gen::CFF_DECOY_A_IDX);
+        let __cff_decoy_b: u64 = $crate::cff::cff_state_id($seed, $crate::shield_gen::CFF_DECOY_B_IDX);
         let mut __cff_state: u64 = $crate::cff::cff_state_id($seed, 0u64) ^ __cff_mask;
         let mut __cff_step_acc: u64 = 0u64;
 
@@ -58,12 +86,12 @@ macro_rules! cff_flatten {
                 }
             )+
             if __cur == __cff_decoy_a {
-                __cff_step_acc = __cff_step_acc.rotate_left(7) ^ 0xA5A5_1337;
+                __cff_step_acc = __cff_step_acc.rotate_left(7) ^ $crate::shield_gen::CFF_NOISE_XOR;
                 __cff_state = __cff_decoy_b ^ __cff_mask;
                 continue;
             }
             if __cur == __cff_decoy_b {
-                __cff_step_acc = __cff_step_acc.wrapping_mul(31);
+                __cff_step_acc = __cff_step_acc.wrapping_mul($crate::shield_gen::CFF_NOISE_MUL);
                 __cff_state = __cff_done ^ __cff_mask;
                 continue;
             }

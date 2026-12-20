@@ -32,7 +32,7 @@ pub struct PeDiskSectionHashes {
     pub rdata_blake3: [u8; 32],
 }
 
-pub const TRAILER_MAGIC: &[u8; 8] = b"KWSIGV1!";
+pub const TRAILER_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_MAGIC;
 pub const TRAILER_WIRE_LEN: usize = 8 + 32 + 4 + 32 + 4 + 4 + 64;
 
 #[derive(Debug, Clone, Copy)]
@@ -804,7 +804,7 @@ pub fn parse_embedded_trailer(data: &[u8]) -> Option<(SignedIntegrityTrailer, us
     if data.len() < TRAILER_WIRE_LEN {
         return None;
     }
-    let magic = crate::obf_bytes!(*b"KWSIGV1!");
+    let magic = crate::obf_bytes!(crate::shield_gen::SHIELD_TRAILER_MAGIC);
 
     let try_decode_at = |start: usize| -> Option<SignedIntegrityTrailer> {
         if start + TRAILER_WIRE_LEN > data.len() {

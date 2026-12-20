@@ -344,3 +344,23 @@ fn watchdog_shuts_down_promptly_on_runtime_drop() {
         started.elapsed()
     );
 }
+
+#[test]
+fn api_hashes_diverge_from_standard_fnv1a() {
+    fn std_fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+    assert_ne!(
+        kiwi_shield::mod_hash!("ntdll.dll"),
+        std_fnv1a(b"ntdll.dll")
+    );
+    assert_ne!(
+        kiwi_shield::api_hash!("NtQueryInformationProcess"),
+        std_fnv1a(b"NtQueryInformationProcess")
+    );
+}
