@@ -1,26 +1,15 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/banner-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/banner-light.svg">
-  <img alt="kiwi-shield v1.1.0 — Windows Runtime Anti-Tamper & Attestation" src="./docs/banner-dark.svg" width="100%">
-</picture>
+# kiwi-shield
 
-<p>
-  <a href="https://github.com/Kxwie-Studios/kiwi-shield/actions"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-shield/ci.yml?branch=main&style=flat-square&label=CI&labelColor=141619&color=4ea87e"></a>
-  <a href="https://github.com/Kxwie-Studios/kiwi-shield/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-shield?style=flat-square&label=RELEASE&labelColor=141619&color=d96b43"></a>
-  <img alt="Windows x86_64" src="https://img.shields.io/badge/TARGET-WINDOWS%20X86__64-24272d?style=flat-square&labelColor=141619">
-  <img alt="Rust 1.80+" src="https://img.shields.io/badge/RUST-1.80%2B-24272d?style=flat-square&labelColor=141619">
-  <a href="./LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/LICENSE-MIT-24272d?style=flat-square&labelColor=141619"></a>
-</p>
+**Rust obfuscator & Windows anti-tamper** crate with compile-time code protection, PE integrity, anti-debug, and hardware attestation.
 
-Native Windows runtime anti-tamper, PE integrity verification, compile-time obfuscation, and hardware-bound cryptographic attestation crate in Rust, paired with [kiwi-vm](https://github.com/Kxwie-Studios/kiwi-vm).
+[![CI](https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/kiwi-shield/ci.yml?branch=main&style=flat-square)](https://github.com/Kxwie-Studios/kiwi-shield/actions)
+[![Release](https://img.shields.io/github/v/release/Kxwie-Studios/kiwi-shield?style=flat-square)](https://github.com/Kxwie-Studios/kiwi-shield/releases/latest)
+[![Target: Windows x86_64](https://img.shields.io/badge/target-Windows%20x86__64-informational?style=flat-square)](#requirements--testing)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)](./LICENSE)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/architecture-light.svg">
-  <img alt="kiwi-shield Defense-in-Depth Runtime Architecture" src="./docs/architecture-dark.svg" width="100%">
-</picture>
+Combines build-secret compile-time obfuscation (`#[kiwi_obf]` CFG flattening, 3-share `obf_str!` / `obf_bytes!`) with native Windows runtime defense: zero-IAT PEB API resolution, anti-debug/anti-RE/ETW probes, normalized `.text`/`.rdata` integrity, an encrypted PE vault, TPM 2.0 DPoP, and [kiwi-vm](https://github.com/Kxwie-Studios/kiwi-vm)-bound envelopes.
 
-See [GitHub Releases](https://github.com/Kxwie-Studios/kiwi-shield/releases/latest), [CHANGELOG.md](./CHANGELOG.md), and [SECURITY.md](./SECURITY.md).
+See [Releases](https://github.com/Kxwie-Studios/kiwi-shield/releases/latest), [CHANGELOG.md](./CHANGELOG.md), and [SECURITY.md](./SECURITY.md).
 
 ## Modules
 
