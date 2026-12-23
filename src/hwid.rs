@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareFingerprint {
@@ -46,11 +47,16 @@ pub fn collect_hwid() -> HardwareFingerprint {
     let vol_serial_raw = read_system_volume_serial();
     let (cpuid_raw, cpu_brand) = read_cpuid_signature();
 
+    let d_smbios = crate::obf_str!("smbios");
+    let d_mguid = crate::obf_str!("mguid");
+    let d_vol = crate::obf_str!("vol");
+    let d_cpuid = crate::obf_str!("cpuid");
+
     let components = HwidComponents {
-        smbios: hash_component("smbios", &smbios_raw),
-        machine_guid: hash_component("mguid", machine_guid_raw.as_bytes()),
-        volume_serial: hash_component("vol", &vol_serial_raw.to_le_bytes()),
-        cpuid: hash_component("cpuid", cpuid_raw.as_bytes()),
+        smbios: hash_component(d_smbios.as_str(), &smbios_raw),
+        machine_guid: hash_component(d_mguid.as_str(), machine_guid_raw.as_bytes()),
+        volume_serial: hash_component(d_vol.as_str(), &vol_serial_raw.to_le_bytes()),
+        cpuid: hash_component(d_cpuid.as_str(), cpuid_raw.as_bytes()),
     };
 
     let comp_domain = crate::obf_str!("kiwi-shield-hwid-composite-v1");
@@ -201,15 +207,13 @@ fn read_machine_guid() -> String {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-        KEY_WOW64_64KEY, REG_VALUE_TYPE,
+        KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
     };
 
-    let subkey_s = crate::obf_str!("SOFTWARE\\Microsoft\\Cryptography\0");
-    let valname_s = crate::obf_str!("MachineGuid\0");
-    let subkey: Vec<u16> = subkey_s.encode_utf16().collect();
-    let valname: Vec<u16> = valname_s.encode_utf16().collect();
+    let mut subkey = kiwi_obf_macro::obf_wstr!("SOFTWARE\\Microsoft\\Cryptography");
+    let mut valname = kiwi_obf_macro::obf_wstr!("MachineGuid");
 
-    unsafe {
+    let result = unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -220,6 +224,8 @@ fn read_machine_guid() -> String {
         )
         .is_err()
         {
+            subkey.zeroize();
+            valname.zeroize();
             return "unknown-mguid".into();
         }
         let mut buf = [0u16; 128];
@@ -234,29 +240,38 @@ fn read_machine_guid() -> String {
             Some(&mut size),
         );
         let _ = RegCloseKey(hkey);
-        if res.is_ok() {
+        let out = if res.is_ok() && ty == REG_SZ {
             let u16_len = (size as usize / 2).min(buf.len());
             String::from_utf16_lossy(&buf[..u16_len])
                 .trim_end_matches('\0')
                 .to_string()
         } else {
             "unknown-mguid".into()
-        }
-    }
+        };
+        buf.zeroize();
+        out
+    };
+    subkey.zeroize();
+    valname.zeroize();
+    result
 }
 
+/// Derives the OS system volume serial directly via `GetSystemWindowsDirectoryW`
+/// instead of reading the spoofable `SystemDrive` environment variable.
 #[cfg(windows)]
 fn read_system_volume_serial() -> u32 {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
-    let drive = std::env::var("SystemDrive")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('\\').to_string())
-        .filter(|s| s.len() == 2 && s.ends_with(':'))
-        .unwrap_or_else(|| "C:".to_string());
-    let root_str = format!("{drive}\\\0");
-    let root: Vec<u16> = root_str.encode_utf16().collect();
+    let mut win_dir = [0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut win_dir)) } as usize;
+    let root: [u16; 4] = if len >= 2 && win_dir[1] == (b':' as u16) {
+        [win_dir[0], b':' as u16, b'\\' as u16, 0]
+    } else {
+        [b'C' as u16, b':' as u16, b'\\' as u16, 0]
+    };
+
     let mut serial = 0u32;
     unsafe {
         let _ = GetVolumeInformationW(
@@ -277,14 +292,17 @@ fn read_cpuid_signature() -> (String, String) {
 
     let leaf0 = __cpuid(0);
     let leaf1 = __cpuid(1);
+    let max_ext = __cpuid(0x8000_0000).eax;
 
     let mut brand_bytes = Vec::with_capacity(48);
-    for leaf in 0x8000_0002u32..=0x8000_0004u32 {
-        let r = __cpuid(leaf);
-        brand_bytes.extend_from_slice(&r.eax.to_le_bytes());
-        brand_bytes.extend_from_slice(&r.ebx.to_le_bytes());
-        brand_bytes.extend_from_slice(&r.ecx.to_le_bytes());
-        brand_bytes.extend_from_slice(&r.edx.to_le_bytes());
+    if max_ext >= 0x8000_0004 {
+        for leaf in 0x8000_0002u32..=0x8000_0004u32 {
+            let r = __cpuid(leaf);
+            brand_bytes.extend_from_slice(&r.eax.to_le_bytes());
+            brand_bytes.extend_from_slice(&r.ebx.to_le_bytes());
+            brand_bytes.extend_from_slice(&r.ecx.to_le_bytes());
+            brand_bytes.extend_from_slice(&r.edx.to_le_bytes());
+        }
     }
     let brand = String::from_utf8_lossy(&brand_bytes)
         .trim_end_matches('\0')
@@ -292,8 +310,8 @@ fn read_cpuid_signature() -> (String, String) {
         .to_string();
 
     let sig = format!(
-        "{:08x}-{:08x}-{:08x}-{brand}",
-        leaf0.ebx, leaf0.edx, leaf1.eax
+        "{:08x}-{:08x}-{:08x}-{:08x}-{brand}",
+        leaf0.ebx, leaf0.edx, leaf0.ecx, leaf1.eax
     );
     (
         sig,

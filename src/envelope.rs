@@ -4,9 +4,9 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 #[cfg(test)]
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use hkdf::Hkdf;
-use kiwi_vm::ExecutionProof;
+use kiwi_vm::{ExecutionContext, ExecutionProof};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -16,6 +16,7 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const ENVELOPE_HKDF_INFO: &str = "kiwi-shield-envelope-v1";
+const MAX_ENVELOPE_CIPHERTEXT_LEN: usize = 16 * 1024 * 1024;
 
 #[cfg(windows)]
 pub struct LockedPlaintext {
@@ -23,6 +24,7 @@ pub struct LockedPlaintext {
     len: usize,
     alloc_len: usize,
     locked: bool,
+    readonly: bool,
 }
 
 #[cfg(windows)]
@@ -39,9 +41,12 @@ impl LockedPlaintext {
         ciphertext_with_tag: &[u8],
     ) -> Result<Self, EnvelopeError> {
         use windows::Win32::System::Memory::{
-            VirtualAlloc, VirtualLock, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+            VirtualAlloc, VirtualLock, VirtualProtect, MEM_COMMIT, MEM_RESERVE,
+            PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
         };
-        if ciphertext_with_tag.len() < 16 {
+        if ciphertext_with_tag.len() < 16
+            || ciphertext_with_tag.len() > MAX_ENVELOPE_CIPHERTEXT_LEN
+        {
             return Err(EnvelopeError::DecryptionFailed);
         }
         let plain_len = ciphertext_with_tag.len() - 16;
@@ -56,10 +61,14 @@ impl LockedPlaintext {
                 len: 0,
                 alloc_len: 0,
                 locked: false,
+                readonly: false,
             });
         }
 
-        let alloc_len = (plain_len + 4095) & !4095;
+        let alloc_len = plain_len
+            .checked_add(4095)
+            .map(|n| n & !4095)
+            .ok_or(EnvelopeError::DecryptionFailed)?;
         unsafe {
             let mem = VirtualAlloc(None, alloc_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if mem.is_null() {
@@ -68,11 +77,12 @@ impl LockedPlaintext {
             let ptr = mem as *mut u8;
             let locked = VirtualLock(mem, alloc_len).is_ok();
             core::ptr::copy_nonoverlapping(ciphertext_with_tag.as_ptr(), ptr, plain_len);
-            let buf = Self {
+            let mut buf = Self {
                 ptr,
                 len: plain_len,
                 alloc_len,
                 locked,
+                readonly: false,
             };
             let slice = core::slice::from_raw_parts_mut(buf.ptr, buf.len);
             if cipher
@@ -81,6 +91,11 @@ impl LockedPlaintext {
             {
                 drop(buf);
                 return Err(EnvelopeError::DecryptionFailed);
+            }
+            // Flip decrypted page to PAGE_READONLY while live (prevents stray writes)
+            let mut old_prot = PAGE_PROTECTION_FLAGS::default();
+            if VirtualProtect(mem, alloc_len, PAGE_READONLY, &mut old_prot).is_ok() {
+                buf.readonly = true;
             }
             Ok(buf)
         }
@@ -102,9 +117,21 @@ impl Deref for LockedPlaintext {
 #[cfg(windows)]
 impl Drop for LockedPlaintext {
     fn drop(&mut self) {
-        use windows::Win32::System::Memory::{VirtualFree, VirtualUnlock, MEM_RELEASE};
+        use windows::Win32::System::Memory::{
+            VirtualFree, VirtualProtect, VirtualUnlock, MEM_RELEASE, PAGE_PROTECTION_FLAGS,
+            PAGE_READWRITE,
+        };
         if !self.ptr.is_null() && self.alloc_len > 0 {
             unsafe {
+                if self.readonly {
+                    let mut old_prot = PAGE_PROTECTION_FLAGS::default();
+                    let _ = VirtualProtect(
+                        self.ptr.cast(),
+                        self.alloc_len,
+                        PAGE_READWRITE,
+                        &mut old_prot,
+                    );
+                }
                 for i in 0..self.alloc_len {
                     core::ptr::write_volatile(self.ptr.add(i), 0u8);
                 }
@@ -117,6 +144,7 @@ impl Drop for LockedPlaintext {
             self.ptr = core::ptr::null_mut();
             self.len = 0;
             self.alloc_len = 0;
+            self.readonly = false;
         }
     }
 }
@@ -134,7 +162,9 @@ impl LockedPlaintext {
         aad: &[u8],
         ciphertext_with_tag: &[u8],
     ) -> Result<Self, EnvelopeError> {
-        if ciphertext_with_tag.len() < 16 {
+        if ciphertext_with_tag.len() < 16
+            || ciphertext_with_tag.len() > MAX_ENVELOPE_CIPHERTEXT_LEN
+        {
             return Err(EnvelopeError::DecryptionFailed);
         }
         let plain_len = ciphertext_with_tag.len() - 16;
@@ -230,11 +260,11 @@ impl EphemeralSessionKey {
         expected_challenge_id: Option<&str>,
         challenge_nonce_hex: Option<&str>,
     ) -> Result<LockedPlaintext, EnvelopeError> {
-        if env.watermark_id.len() < 4 {
+        if env.watermark_id.len() < 4 || env.watermark_id.contains('|') {
             return Err(EnvelopeError::InvalidSignature);
         }
         if let Some(exp_cid) = expected_challenge_id {
-            if env.challenge_id.as_deref() != Some(exp_cid) {
+            if env.challenge_id.as_deref() != Some(exp_cid) || exp_cid.contains('|') {
                 return Err(EnvelopeError::InvalidSignature);
             }
         }
@@ -242,6 +272,42 @@ impl EphemeralSessionKey {
             env,
             server_pubkey_bytes,
             vm_proof,
+            now_epoch,
+            challenge_nonce_hex,
+        )
+    }
+
+    /// Context-bound envelope unwrap: verifies the sealed `ExecutionProof` against both the
+    /// expected program digest and live `ExecutionContext` (nonce/HWID/policy) inside the
+    /// constant-time key diffusion layer so cross-session/cross-policy VM proofs fail AEAD.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_envelope_bound(
+        &self,
+        env: &SignedJitEnvelope,
+        server_pubkey_bytes: &[u8; 32],
+        vm_proof: &ExecutionProof,
+        expected_program_digest: &[u8; 32],
+        expected_ctx: &ExecutionContext<'_>,
+        now_epoch: i64,
+        expected_challenge_id: Option<&str>,
+        challenge_nonce_hex: Option<&str>,
+    ) -> Result<LockedPlaintext, EnvelopeError> {
+        if env.watermark_id.len() < 4 || env.watermark_id.contains('|') {
+            return Err(EnvelopeError::InvalidSignature);
+        }
+        if let Some(exp_cid) = expected_challenge_id {
+            if env.challenge_id.as_deref() != Some(exp_cid) || exp_cid.contains('|') {
+                return Err(EnvelopeError::InvalidSignature);
+            }
+        }
+        let diffusion = Zeroizing::new(
+            vm_proof.poison_diffusion_key_bound(expected_program_digest, expected_ctx),
+        );
+        self.unwrap_inner(
+            env,
+            server_pubkey_bytes,
+            vm_proof,
+            &diffusion,
             now_epoch,
             challenge_nonce_hex,
         )
@@ -255,6 +321,34 @@ impl EphemeralSessionKey {
         now_epoch: i64,
         challenge_nonce_hex: Option<&str>,
     ) -> Result<LockedPlaintext, EnvelopeError> {
+        let diffusion = Zeroizing::new(vm_proof.poison_diffusion_key());
+        self.unwrap_inner(
+            env,
+            server_pubkey_bytes,
+            vm_proof,
+            &diffusion,
+            now_epoch,
+            challenge_nonce_hex,
+        )
+    }
+
+    fn unwrap_inner(
+        &self,
+        env: &SignedJitEnvelope,
+        server_pubkey_bytes: &[u8; 32],
+        vm_proof: &ExecutionProof,
+        diffusion: &Zeroizing<[u8; 32]>,
+        now_epoch: i64,
+        challenge_nonce_hex: Option<&str>,
+    ) -> Result<LockedPlaintext, EnvelopeError> {
+        if server_pubkey_bytes == &[0u8; 32] {
+            return Err(EnvelopeError::InvalidServerKey);
+        }
+        if env.watermark_id.contains('|')
+            || env.challenge_id.as_deref().is_some_and(|c| c.contains('|'))
+        {
+            return Err(EnvelopeError::InvalidSignature);
+        }
         if env.version != 2 || env.ttl_secs <= 0 || env.ttl_secs > 300 {
             return Err(EnvelopeError::Expired {
                 issued_at: env.issued_at,
@@ -279,11 +373,11 @@ impl EphemeralSessionKey {
             seed: 0xD4E5_F601_0203_0404,
             0 => {
                 match VerifyingKey::from_bytes(server_pubkey_bytes) {
-                    Ok(vk) => match B64.decode(&env.ed25519_sig_b64) {
+                    Ok(vk) if !vk.is_weak() => match B64.decode(&env.ed25519_sig_b64) {
                         Ok(sig_bytes) => match Signature::from_slice(&sig_bytes) {
                             Ok(sig) => {
                                 let transcript = canonical_transcript(env);
-                                if vk.verify(&transcript, &sig).is_err() {
+                                if vk.verify_strict(&transcript, &sig).is_err() {
                                     stage_err = Some(EnvelopeError::InvalidSignature);
                                 }
                             }
@@ -291,7 +385,7 @@ impl EphemeralSessionKey {
                         },
                         Err(_) => stage_err = Some(EnvelopeError::InvalidEncoding),
                     },
-                    Err(_) => stage_err = Some(EnvelopeError::InvalidServerKey),
+                    _ => stage_err = Some(EnvelopeError::InvalidServerKey),
                 }
             },
             1 => {
@@ -312,15 +406,22 @@ impl EphemeralSessionKey {
                         ciphertext = B64
                             .decode(&env.ciphertext_b64)
                             .map_err(|_| EnvelopeError::InvalidEncoding)?;
+                        if ciphertext.len() < 16 || ciphertext.len() > MAX_ENVELOPE_CIPHERTEXT_LEN {
+                            return Err(EnvelopeError::DecryptionFailed);
+                        }
 
                         let shared = self.secret.diffie_hellman(&X25519Public::from(server_pub_arr));
+                        // RFC 7748 §6.1: reject low-order / non-contributory X25519 public keys
+                        if !shared.was_contributory() {
+                            return Err(EnvelopeError::DecryptionFailed);
+                        }
                         let hk = Hkdf::<Sha256>::new(Some(&nonce_arr), shared.as_bytes());
                         let base_info = crate::obf_str!("kiwi-shield-envelope-v1");
                         let hkdf_info = match challenge_nonce_hex {
                             Some(nonce_hex) if !nonce_hex.is_empty() => {
-                                format!("{}:{nonce_hex}", base_info.as_str())
+                                Zeroizing::new(format!("{}:{nonce_hex}", base_info.as_str()))
                             }
-                            _ => base_info.to_string(),
+                            _ => Zeroizing::new(base_info.to_string()),
                         };
                         hk.expand(hkdf_info.as_bytes(), aead_key.as_mut())
                             .map_err(|_| EnvelopeError::DecryptionFailed)?;
@@ -333,7 +434,6 @@ impl EphemeralSessionKey {
             },
             2 => {
                 if stage_err.is_none() {
-                    let diffusion = vm_proof.poison_diffusion_key();
                     for (k, &d) in aead_key.iter_mut().zip(diffusion.iter()) {
                         *k ^= d;
                     }
@@ -345,6 +445,7 @@ impl EphemeralSessionKey {
         );
 
         if let Some(err) = stage_err {
+            ciphertext.zeroize();
             return Err(err);
         }
 
@@ -449,7 +550,22 @@ mod tests {
         let clean_proof = KiwiVm::new()
             .execute(
                 &prog,
-                &[1, 1, 0, 10, 20, 10, 20, now as u64, (now + 900) as u64, 999],
+                &[
+                    1,
+                    1,
+                    0,
+                    10,
+                    20,
+                    10,
+                    20,
+                    now as u64,
+                    (now + 900) as u64,
+                    999,
+                    30,
+                    40,
+                    30,
+                    40,
+                ],
             )
             .unwrap();
         let unwrapped = client_sess
@@ -457,10 +573,43 @@ mod tests {
             .unwrap();
         assert_eq!(&unwrapped[..], plaintext);
 
+        // Low-order all-zero X25519 public key must be rejected (RFC 7748 §6.1)
+        let mut low_order_env = env.clone();
+        low_order_env.server_ephemeral_pub_b64 = B64.encode([0u8; 32]);
+        low_order_env.ed25519_sig_b64 = B64.encode(
+            server_ed
+                .sign(&canonical_transcript(&low_order_env))
+                .to_bytes(),
+        );
+        assert!(matches!(
+            client_sess.unwrap_envelope(
+                &low_order_env,
+                server_ed.verifying_key().as_bytes(),
+                &clean_proof,
+                now + 5
+            ),
+            Err(EnvelopeError::DecryptionFailed)
+        ));
+
         let poisoned_proof = KiwiVm::new()
             .execute(
                 &prog,
-                &[1, 1, 4, 10, 20, 10, 20, now as u64, (now + 900) as u64, 999],
+                &[
+                    1,
+                    1,
+                    4,
+                    10,
+                    20,
+                    10,
+                    20,
+                    now as u64,
+                    (now + 900) as u64,
+                    999,
+                    30,
+                    40,
+                    30,
+                    40,
+                ],
             )
             .unwrap();
         assert!(matches!(

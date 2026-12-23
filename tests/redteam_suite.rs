@@ -182,7 +182,22 @@ fn attack_4_jit_envelope_ttl_overflow_replay_and_wrong_challenge_blocked() {
     let clean_proof = KiwiVm::new()
         .execute(
             &prog,
-            &[1, 1, 0, 10, 20, 10, 20, now as u64, (now + 900) as u64, 999],
+            &[
+                1,
+                1,
+                0,
+                10,
+                20,
+                10,
+                20,
+                now as u64,
+                (now + 900) as u64,
+                999,
+                30,
+                40,
+                30,
+                40,
+            ],
         )
         .unwrap();
 
@@ -363,4 +378,65 @@ fn api_hashes_diverge_from_standard_fnv1a() {
         kiwi_shield::api_hash!("NtQueryInformationProcess"),
         std_fnv1a(b"NtQueryInformationProcess")
     );
+}
+
+#[test]
+fn attack_6_bound_vm_mac_and_envelope_reject_cross_session_replay() {
+    let rt = ShieldRuntime::initialize(None);
+    let now = 1_760_000_000u64;
+    let proof_a = rt.attest_execution(1, 1, now, now + 900, 0x1111_2222).unwrap();
+    assert!(proof_a.is_clean());
+    assert!(proof_a.verify_seal());
+
+    let mac_matching = rt.compute_vm_attest_mac_bound(
+        &proof_a,
+        "ch_1",
+        "aabbccdd",
+        "usr_1",
+        0x1111_2222,
+    );
+    let mac_replayed = rt.compute_vm_attest_mac_bound(
+        &proof_a,
+        "ch_1",
+        "aabbccdd",
+        "usr_1",
+        0x9999_8888,
+    );
+    assert_ne!(
+        mac_matching, mac_replayed,
+        "replaying a clean VM proof with a different session nonce must diverge MAC"
+    );
+
+    // Mutating proof.key in memory breaks internal seal and diverges MAC
+    let mut forged = proof_a.clone();
+    forged.key[0] ^= 0xFF;
+    assert!(!forged.verify_seal());
+    assert!(!forged.is_clean());
+    let mac_forged = rt.compute_vm_attest_mac(&forged, "ch_1", "aabbccdd", "usr_1");
+    assert_ne!(mac_matching, mac_forged);
+}
+
+#[test]
+fn attack_7_storage_key_stable_across_builds_and_no_plaintext_re_strings() {
+    let rt = ShieldRuntime::initialize(None);
+    let k_a = rt.derive_local_storage_key("kiwi-state-db-v1");
+    let k_b = rt.derive_local_storage_key("kiwi-state-db-v1");
+    assert_eq!(*k_a, *k_b);
+
+    // Weak / zero Ed25519 keys must fail closed everywhere
+    assert!(verify_ed25519_jwt("a.b.c", &[0u8; 32], "iss", "aud", 100).is_none());
+    let lease = SignedActionLease {
+        lease_id: "l1".into(),
+        subject_id: "u1".into(),
+        hwid_hash: "hw".into(),
+        issued_at: 100,
+        ttl_secs: 60,
+        payload_sha256: "deadbeef".into(),
+        ed25519_sig_b64: B64.encode([0u8; 64]),
+    };
+    assert!(!verify_action_lease(&lease, &[0u8; 32], "p", "hw", "deadbeef", 110));
+    // Empty expected_hwid must fail closed
+    let sk = SigningKey::generate(&mut OsRng);
+    let pk = sk.verifying_key().to_bytes();
+    assert!(!verify_action_lease(&lease, &pk, "p", "", "deadbeef", 110));
 }

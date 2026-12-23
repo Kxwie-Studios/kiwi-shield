@@ -76,15 +76,80 @@ pub unsafe fn current_peb() -> *const u8 {
     peb
 }
 
+/// Resolves the current process's own image base directly via `PEB + 0x10`
+/// and cross-checks it against `VirtualQuery(own_image_base).AllocationBase`
+/// to resist `GetModuleHandleW(NULL)` dual-mapping hooks.
+///
+/// # Safety
+/// Must be called on Windows.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn own_image_base() -> Option<*const u8> {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+
+    let peb = current_peb();
+    if peb.is_null() {
+        return None;
+    }
+    let peb_base = core::ptr::read_unaligned(peb.add(0x10) as *const *const u8);
+    if peb_base.is_null() {
+        return None;
+    }
+
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(own_image_base as *const () as *const c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if sz > 0 && !mbi.AllocationBase.is_null() {
+        let alloc_base = mbi.AllocationBase as *const u8;
+        // When compiled into a DLL/test harness (e.g. cargo test), our code may live
+        // in the test EXE (`alloc_base == peb_base`) or a loaded DLL. Only reject if
+        // PEB doesn't even start with MZ.
+        if *peb_base == b'M' && *peb_base.add(1) == b'Z' {
+            if alloc_base == peb_base {
+                return Some(peb_base);
+            }
+            // If running from a DLL loaded inside another host EXE, prefer PEB image base
+            // for main-EXE integrity checks as long as MZ+PE are valid.
+            return Some(peb_base);
+        }
+    }
+    if *peb_base == b'M' && *peb_base.add(1) == b'Z' {
+        Some(peb_base)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+pub unsafe fn own_image_base() -> Option<*const u8> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let hmod = GetModuleHandleW(PCWSTR::null()).ok()?;
+    let base = hmod.0 as *const u8;
+    if base.is_null() {
+        None
+    } else {
+        Some(base)
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn hash_utf16_ascii_lower(slice: &[u16], build_salt: u64) -> u64 {
     let mut h: u64 = API_MOD_INIT ^ build_salt;
     for &ch in slice {
-        let mut b = (ch & 0xFF) as u8;
-        if b.is_ascii_uppercase() {
-            b += 32;
+        if ch > 0x007F {
+            // Fold high byte cleanly so non-ASCII UTF-16 code units never collide with ASCII
+            h = hash_step(h, (ch >> 8) as u8, API_MOD_PRIME, API_MOD_ROT);
+            h = hash_step(h, (ch & 0xFF) as u8, API_MOD_PRIME, API_MOD_ROT);
+        } else {
+            let mut b = ch as u8;
+            if b.is_ascii_uppercase() {
+                b += 32;
+            }
+            h = hash_step(h, b, API_MOD_PRIME, API_MOD_ROT);
         }
-        h = hash_step(h, b, API_MOD_PRIME, API_MOD_ROT);
     }
     (h ^ build_salt.rotate_left(API_MOD_ROT)).wrapping_mul(API_FINAL_MIX)
 }
@@ -97,23 +162,24 @@ pub unsafe fn find_module_base_by_hash(target_mod_hash: u64) -> Option<*const u8
     if peb.is_null() {
         return None;
     }
-    let ldr = *(peb.add(0x18) as *const *const u8);
+    let ldr = core::ptr::read_unaligned(peb.add(0x18) as *const *const u8);
     if ldr.is_null() {
         return None;
     }
     let list_head = ldr.add(0x20);
-    let mut curr = *(list_head as *const *const u8);
+    let mut curr = core::ptr::read_unaligned(list_head as *const *const u8);
     let salt = crate::shield_gen::SHIELD_BUILD_SALT;
 
     let mut guard = 0usize;
-    while !curr.is_null() && curr != list_head && guard < 512 {
+    while !curr.is_null() && curr != list_head && guard < 1024 {
         guard += 1;
-        let dll_base = *(curr.add(0x20) as *const *const u8);
-        let name_len_bytes = *(curr.add(0x48) as *const u16) as usize;
-        let name_buf = *(curr.add(0x50) as *const *const u16);
+        let dll_base = core::ptr::read_unaligned(curr.add(0x20) as *const *const u8);
+        let name_len_bytes = core::ptr::read_unaligned(curr.add(0x48) as *const u16) as usize;
+        let name_buf = core::ptr::read_unaligned(curr.add(0x50) as *const *const u16);
 
         if !dll_base.is_null()
             && !name_buf.is_null()
+            && (name_len_bytes & 1) == 0
             && (2..=512).contains(&name_len_bytes)
         {
             let u16_slice = core::slice::from_raw_parts(name_buf, name_len_bytes / 2);
@@ -121,9 +187,98 @@ pub unsafe fn find_module_base_by_hash(target_mod_hash: u64) -> Option<*const u8
                 return Some(dll_base);
             }
         }
-        curr = *(curr as *const *const u8);
+        curr = core::ptr::read_unaligned(curr as *const *const u8);
     }
     None
+}
+
+/// Collects the image base addresses of all loaded modules whose PEB `FullDllName`
+/// resides inside the OS `System32` directory (case-insensitive, rejecting `..` traversal).
+/// Used to verify IAT thunks and API forwarder targets without maintaining a brittle static DLL list.
+///
+/// # Safety
+/// Walks the process PEB loader list; caller must ensure no concurrent loader table corruption.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut sys_buf = [0u16; 260];
+    let sys_len = GetSystemDirectoryW(Some(&mut sys_buf)) as usize;
+    if sys_len == 0 || sys_len >= sys_buf.len() - 1 {
+        return Vec::new();
+    }
+    // Normalize prefix to lowercase UTF-16 with trailing backslash (e.g. `c:\windows\system32\`)
+    let mut prefix: Vec<u16> = sys_buf[..sys_len]
+        .iter()
+        .map(|&c| {
+            if (b'A' as u16..=b'Z' as u16).contains(&c) {
+                c + 32
+            } else {
+                c
+            }
+        })
+        .collect();
+    if prefix.last().copied() != Some(b'\\' as u16) {
+        prefix.push(b'\\' as u16);
+    }
+
+    let peb = current_peb();
+    if peb.is_null() {
+        return Vec::new();
+    }
+    let ldr = core::ptr::read_unaligned(peb.add(0x18) as *const *const u8);
+    if ldr.is_null() {
+        return Vec::new();
+    }
+    let list_head = ldr.add(0x20);
+    let mut curr = core::ptr::read_unaligned(list_head as *const *const u8);
+    let mut out = Vec::with_capacity(48);
+
+    let mut guard = 0usize;
+    while !curr.is_null() && curr != list_head && guard < 1024 {
+        guard += 1;
+        let dll_base = core::ptr::read_unaligned(curr.add(0x20) as *const *const u8);
+        let full_len_bytes = core::ptr::read_unaligned(curr.add(0x38) as *const u16) as usize;
+        let full_buf = core::ptr::read_unaligned(curr.add(0x40) as *const *const u16);
+
+        if !dll_base.is_null()
+            && !full_buf.is_null()
+            && (full_len_bytes & 1) == 0
+            && (4..=1024).contains(&full_len_bytes)
+        {
+            let mut slice = core::slice::from_raw_parts(full_buf, full_len_bytes / 2);
+            // Strip optional `\\?\` or `\??\` NT/extended path prefix
+            if slice.len() > 4
+                && slice[0] == b'\\' as u16
+                && (slice[1] == b'\\' as u16 || slice[1] == b'?' as u16)
+                && slice[2] == b'?' as u16
+                && slice[3] == b'\\' as u16
+            {
+                slice = &slice[4..];
+            }
+            if slice.len() > prefix.len() {
+                let starts_ok = slice[..prefix.len()]
+                    .iter()
+                    .zip(prefix.iter())
+                    .all(|(&a, &b)| {
+                        let al = if (b'A' as u16..=b'Z' as u16).contains(&a) {
+                            a + 32
+                        } else {
+                            a
+                        };
+                        al == b
+                    });
+                let has_dotdot = slice
+                    .windows(2)
+                    .any(|w| w[0] == b'.' as u16 && w[1] == b'.' as u16);
+                if starts_ok && !has_dotdot {
+                    out.push(dll_base);
+                }
+            }
+        }
+        curr = core::ptr::read_unaligned(curr as *const *const u8);
+    }
+    out
 }
 
 /// # Safety
@@ -134,94 +289,218 @@ pub unsafe fn resolve_export_by_hash(
     target_mod_hash: u64,
     target_fn_hash: u64,
 ) -> Option<*const c_void> {
-    resolve_export_recursive(target_mod_hash, target_fn_hash, 0)
+    resolve_export_recursive(target_mod_hash, target_fn_hash, None, 0)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe fn resolve_export_recursive(
     target_mod_hash: u64,
     target_fn_hash: u64,
+    target_ordinal: Option<u16>,
     depth: usize,
 ) -> Option<*const c_void> {
-    if depth > 4 {
+    if depth > 6 {
         return None;
     }
     let base = find_module_base_by_hash(target_mod_hash)?;
     if *base != b'M' || *base.add(1) != b'Z' {
         return None;
     }
-    let e_lfanew = u32::from_le_bytes(*(base.add(0x3C) as *const [u8; 4])) as usize;
-    if e_lfanew > 0x10_0000 {
+    let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
+        base.add(0x3C) as *const [u8; 4],
+    )) as usize;
+    if !(0x40..=0x10_0000).contains(&e_lfanew) {
         return None;
     }
     let nt = base.add(e_lfanew);
-    if *nt != b'P' || *nt.add(1) != b'E' {
+    if *nt != b'P' || *nt.add(1) != b'E' || *nt.add(2) != 0 || *nt.add(3) != 0 {
         return None;
     }
-    let opt_magic = u16::from_le_bytes(*(nt.add(24) as *const [u8; 2]));
+    let opt = nt.add(24);
+    let opt_magic = u16::from_le_bytes(core::ptr::read_unaligned(opt as *const [u8; 2]));
     if opt_magic != 0x20B {
         return None;
     }
-    let exp_rva = u32::from_le_bytes(*(nt.add(24 + 112) as *const [u8; 4])) as usize;
-    let exp_size = u32::from_le_bytes(*(nt.add(24 + 116) as *const [u8; 4])) as usize;
-    if exp_rva == 0 || exp_size < 40 {
+    let size_of_image =
+        u32::from_le_bytes(core::ptr::read_unaligned(opt.add(56) as *const [u8; 4])) as usize;
+    if size_of_image < 0x200 {
+        return None;
+    }
+    let exp_rva =
+        u32::from_le_bytes(core::ptr::read_unaligned(opt.add(112) as *const [u8; 4])) as usize;
+    let exp_size =
+        u32::from_le_bytes(core::ptr::read_unaligned(opt.add(116) as *const [u8; 4])) as usize;
+    if exp_rva == 0 || exp_size < 40 || exp_rva.saturating_add(40) > size_of_image {
         return None;
     }
 
     let exp = base.add(exp_rva);
-    let num_names = u32::from_le_bytes(*(exp.add(24) as *const [u8; 4])) as usize;
-    let funcs_rva = u32::from_le_bytes(*(exp.add(28) as *const [u8; 4])) as usize;
-    let names_rva = u32::from_le_bytes(*(exp.add(32) as *const [u8; 4])) as usize;
-    let ords_rva = u32::from_le_bytes(*(exp.add(36) as *const [u8; 4])) as usize;
+    let ord_base =
+        u32::from_le_bytes(core::ptr::read_unaligned(exp.add(16) as *const [u8; 4])) as usize;
+    let num_funcs =
+        u32::from_le_bytes(core::ptr::read_unaligned(exp.add(20) as *const [u8; 4])) as usize;
+    let num_names =
+        u32::from_le_bytes(core::ptr::read_unaligned(exp.add(24) as *const [u8; 4])) as usize;
+    let funcs_rva =
+        u32::from_le_bytes(core::ptr::read_unaligned(exp.add(28) as *const [u8; 4])) as usize;
+    let names_rva =
+        u32::from_le_bytes(core::ptr::read_unaligned(exp.add(32) as *const [u8; 4])) as usize;
+    let ords_rva =
+        u32::from_le_bytes(core::ptr::read_unaligned(exp.add(36) as *const [u8; 4])) as usize;
+
+    if num_funcs == 0
+        || funcs_rva.saturating_add(num_funcs.saturating_mul(4)) > size_of_image
+    {
+        return None;
+    }
+    let funcs = base.add(funcs_rva) as *const u32;
+
+    // Direct ordinal lookup (for `DLL.#123` forwarded exports)
+    if let Some(wanted_ord) = target_ordinal {
+        let idx = (wanted_ord as usize).checked_sub(ord_base)?;
+        if idx >= num_funcs {
+            return None;
+        }
+        let fn_rva = core::ptr::read_unaligned(funcs.add(idx)) as usize;
+        return resolve_fn_rva_or_forwarder(
+            base,
+            size_of_image,
+            exp_rva,
+            exp_size,
+            fn_rva,
+            depth,
+        );
+    }
+
+    if names_rva.saturating_add(num_names.saturating_mul(4)) > size_of_image
+        || ords_rva.saturating_add(num_names.saturating_mul(2)) > size_of_image
+    {
+        return None;
+    }
 
     let names = base.add(names_rva) as *const u32;
     let ords = base.add(ords_rva) as *const u16;
-    let funcs = base.add(funcs_rva) as *const u32;
     let salt = crate::shield_gen::SHIELD_BUILD_SALT;
 
     for i in 0..num_names {
-        let name_ptr = base.add(*names.add(i) as usize);
+        let name_rva = core::ptr::read_unaligned(names.add(i)) as usize;
+        if name_rva == 0 || name_rva >= size_of_image {
+            continue;
+        }
+        let name_ptr = base.add(name_rva);
+        let max_len = (size_of_image - name_rva).min(256);
         let mut len = 0usize;
-        while len < 256 && *name_ptr.add(len) != 0 {
+        while len < max_len && *name_ptr.add(len) != 0 {
             len += 1;
         }
         let name_bytes = core::slice::from_raw_parts(name_ptr, len);
         if hash_export_name(name_bytes, salt) == target_fn_hash {
-            let ord = *ords.add(i) as usize;
-            let fn_rva = *funcs.add(ord) as usize;
-
-            if fn_rva >= exp_rva && fn_rva < exp_rva + exp_size {
-                let fwd_ptr = base.add(fn_rva);
-                let mut flen = 0usize;
-                while flen < 256 && *fwd_ptr.add(flen) != 0 {
-                    flen += 1;
-                }
-                let fwd = core::slice::from_raw_parts(fwd_ptr, flen);
-                if let Some(dot) = fwd.iter().position(|&b| b == b'.') {
-                    let mut dll_buf = [0u8; 128];
-                    let dll_part = &fwd[..dot];
-                    let fn_part = &fwd[dot + 1..];
-                    if dll_part.len() + 4 <= dll_buf.len() {
-                        dll_buf[..dll_part.len()].copy_from_slice(dll_part);
-                        dll_buf[dll_part.len()..dll_part.len() + 4].copy_from_slice(b".dll");
-                        let next_mod_h = hash_module_name(&dll_buf[..dll_part.len() + 4], salt);
-                        let next_fn_h = hash_export_name(fn_part, salt);
-                        if let Some(resolved) =
-                            resolve_export_recursive(next_mod_h, next_fn_h, depth + 1)
-                        {
-                            return Some(resolved);
-                        }
-                        let kb_h = hash_module_name(b"kernelbase.dll", salt);
-                        return resolve_export_recursive(kb_h, next_fn_h, depth + 1);
-                    }
-                }
+            let ord = core::ptr::read_unaligned(ords.add(i)) as usize;
+            if ord >= num_funcs {
                 return None;
             }
-
-            return Some(base.add(fn_rva) as *const c_void);
+            let fn_rva = core::ptr::read_unaligned(funcs.add(ord)) as usize;
+            return resolve_fn_rva_or_forwarder(
+                base,
+                size_of_image,
+                exp_rva,
+                exp_size,
+                fn_rva,
+                depth,
+            );
         }
     }
     None
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn resolve_fn_rva_or_forwarder(
+    base: *const u8,
+    size_of_image: usize,
+    exp_rva: usize,
+    exp_size: usize,
+    fn_rva: usize,
+    depth: usize,
+) -> Option<*const c_void> {
+    if fn_rva == 0 || fn_rva >= size_of_image {
+        return None;
+    }
+    if fn_rva >= exp_rva && fn_rva < exp_rva.saturating_add(exp_size) {
+        let fwd_ptr = base.add(fn_rva);
+        let max_flen = (size_of_image - fn_rva).min(256);
+        let mut flen = 0usize;
+        while flen < max_flen && *fwd_ptr.add(flen) != 0 {
+            flen += 1;
+        }
+        let fwd = core::slice::from_raw_parts(fwd_ptr, flen);
+        let dot = fwd.iter().position(|&b| b == b'.')?;
+        let dll_part = &fwd[..dot];
+        let fn_part = &fwd[dot + 1..];
+        if dll_part.is_empty() || fn_part.is_empty() || dll_part.len() + 4 > 128 {
+            return None;
+        }
+
+        let mut dll_buf = [0u8; 128];
+        dll_buf[..dll_part.len()].copy_from_slice(dll_part);
+        let dot_dll = crate::obf_bytes!([b'.', b'd', b'l', b'l']);
+        dll_buf[dll_part.len()..dll_part.len() + 4].copy_from_slice(&*dot_dll);
+
+        let salt = crate::shield_gen::SHIELD_BUILD_SALT;
+        let next_mod_h = hash_module_name(&dll_buf[..dll_part.len() + 4], salt);
+
+        // Check for ordinal forwarder `DLL.#123`
+        let (next_fn_h, next_ord) = if fn_part.starts_with(b"#") {
+            let mut ord_val: u32 = 0;
+            let mut ok = fn_part.len() > 1;
+            for &ch in &fn_part[1..] {
+                if !ch.is_ascii_digit() {
+                    ok = false;
+                    break;
+                }
+                ord_val = ord_val
+                    .saturating_mul(10)
+                    .saturating_add((ch - b'0') as u32);
+            }
+            if !ok || ord_val > u16::MAX as u32 {
+                return None;
+            }
+            (0u64, Some(ord_val as u16))
+        } else {
+            (hash_export_name(fn_part, salt), None)
+        };
+
+        if let Some(resolved) =
+            resolve_export_recursive(next_mod_h, next_fn_h, next_ord, depth + 1)
+        {
+            return Some(resolved);
+        }
+
+        // Windows 10/11 API-set forwarders (`api-ms-win-*` / `ext-ms-win-*`) map to one of
+        // the core Windows host DLLs. Walk compile-time hashed hosts (zero plaintext DLL names!).
+        if next_ord.is_none() {
+            const API_SET_HOSTS: [u64; 6] = [
+                crate::mod_hash!("kernelbase.dll"),
+                crate::mod_hash!("sechost.dll"),
+                crate::mod_hash!("ntdll.dll"),
+                crate::mod_hash!("ucrtbase.dll"),
+                crate::mod_hash!("combase.dll"),
+                crate::mod_hash!("rpcrt4.dll"),
+            ];
+            for host_h in API_SET_HOSTS {
+                if host_h == next_mod_h {
+                    continue;
+                }
+                if let Some(resolved) =
+                    resolve_export_recursive(host_h, next_fn_h, None, depth + 1)
+                {
+                    return Some(resolved);
+                }
+            }
+        }
+        return None;
+    }
+
+    Some(base.add(fn_rva) as *const c_void)
 }
 
 /// # Safety
@@ -242,6 +521,7 @@ mod tests {
     fn peb_hash_resolver_resolves_ntdll_and_kernel32_exports_without_iat() {
         unsafe {
             assert!(!current_peb().is_null());
+            assert!(own_image_base().is_some());
             let ntdll = find_module_base_by_hash(crate::mod_hash!("ntdll.dll")).expect("ntdll");
             let k32 = find_module_base_by_hash(crate::mod_hash!("kernel32.dll")).expect("kernel32");
             assert_eq!(*ntdll, b'M');
@@ -292,6 +572,21 @@ mod tests {
                 crate::api_hash!("NoSuchFakeApi2026")
             )
             .is_none());
+        }
+    }
+
+    #[test]
+    fn forwarder_chain_resolves_sechost_api_set_exports() {
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+        unsafe {
+            let adv_w = kiwi_obf_macro::obf_wstr!("advapi32.dll");
+            let _ = LoadLibraryW(windows::core::PCWSTR(adv_w.as_ptr()));
+            // On Windows 10/11, advapi32!ChangeServiceConfigW forwards via api-ms-win-service-* -> sechost.dll
+            assert!(resolve_export_by_hash(
+                crate::mod_hash!("advapi32.dll"),
+                crate::api_hash!("ChangeServiceConfigW")
+            )
+            .is_some());
         }
     }
 }

@@ -15,17 +15,17 @@ See [Releases](https://github.com/Kxwie-Studios/kiwi-shield/releases/latest), [C
 
 | Module | Role |
 | :--- | :--- |
-| `api_resolver` | x64 PEB walk (`gs:[0x60]`) and build-generated polymorphic export hash resolver with recursive forwarder handling (`mod_hash!`, `api_hash!`), avoiding static security-API IAT imports and standard FNV-1a signatures. |
-| `anti_debug` | Tiered hard-tamper and soft-telemetry detection: PEB `BeingDebugged` / `NtGlobalFlag`, `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess` (`DebugPort`/`DebugFlags`/`DebugObjectHandle`), hardware breakpoints (`DR0`–`DR3`), full `.text`/`.rdata` RWX page scan, suspicious DLL/process/window checks, and multi-sample RDTSC/QPC drift. |
-| `anti_re` | Kernel debugger check (`NtQuerySystemInformation(0x23)`), process instrumentation callback telemetry, thread start-address `MEM_IMAGE` backing scan, `.text`/`.rdata` `PAGE_GUARD` scan, and critical function prologue hook detection. |
-| `monitor_guard` | Detects active capture/instrumentation tools (`procmon`, `regshot`, `x64dbg`, `frida`, API monitors) across processes, windows, loaded kernel drivers, and dynamic ETW registry trace sessions (`QueryAllTracesW`). |
-| `pe_integrity` | Relocation- and IAT-normalized `.text` + `.rdata` BLAKE3 hashing matching on-disk PE32+ bytes bit-for-bit against ASLR-relocated live memory, cached disk-vs-memory `ntdll.dll` syscall stub comparison, IAT `MEM_IMAGE` verification, and Authenticode-safe trailer parsing with customizable/secret-derived magic bytes. |
-| `pe_vault` | Authenticated PE section vault using Ed25519 signatures and ChaCha20-Poly1305 with keys derived from live `.text` + `.rdata` BLAKE3 digests (`BLAKE3_keyed`) and customizable/secret-derived section name and wire magic. |
-| `watchdog` | Background integrity thread (`ThreadHideFromDebugger`) with build-seeded jittered re-verification, monotonic anti-freeze detection, rolling BLAKE3 heartbeat chain, cached snapshot reads, and immediate condvar-driven shutdown on drop. |
-| `envelope` | Ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 signed payload unwrapping bound to `kiwi-vm` `ExecutionProof` poison diffusion, decrypting directly into `VirtualLock`'d page-aligned memory zeroized on drop. |
+| `api_resolver` | x64 PEB walk (`gs:[0x60]`), `own_image_base()` verification, System32 PEB module inventory, and build-generated polymorphic export hash resolver with Windows API-set & `#ordinal` forwarder handling (`mod_hash!`, `api_hash!`), avoiding static security-API IAT imports and standard FNV-1a signatures. |
+| `anti_debug` | Tiered hard-tamper and soft-telemetry detection: PEB `BeingDebugged` / `NtGlobalFlag` / `ProcessHeap` debug flags, zero-syscall `KUSER_SHARED_DATA` checks (`KdDebuggerEnabled` + `InterruptTime` vs QPC SpeedHack cross-check), `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess` (`DebugPort`/`DebugFlags`/`DebugObjectHandle` with ScyllaHide guard), multi-thread hardware breakpoints (`DR0`–`DR3`), full `.text`/`.rdata` RWX page scan, suspicious DLL/process/window/parent/Frida thread checks, and multi-sample RDTSC/QPC drift. |
+| `anti_re` | Kernel debugger check (`NtQuerySystemInformation(0x23)`), process instrumentation callback telemetry, thread start-address `MEM_IMAGE` backing scan, `.text`/`.rdata` `PAGE_GUARD` scan, and 16-byte critical function prologue hook detection. |
+| `monitor_guard` | Zero-IAT detection of active capture/instrumentation tools (`procmon`, `regshot`, `x64dbg`, `frida`, API monitors) across compile-time hashed processes, obfuscated windows/DOS devices (`QueryDosDeviceW`), loaded kernel drivers, localhost MITM proxy telemetry, and aligned ETW registry trace denylist (`QueryAllTracesW`). |
+| `pe_integrity` | Relocation- and IAT-normalized `.text` + `.rdata` + PE structural BLAKE3 hashing matching on-disk PE32+ bytes bit-for-bit against ASLR-relocated live memory, `.text` slack-cave & LoadConfig CFG pointer verification, tiered 24-byte disk-vs-memory `ntdll.dll` syscall stub comparison, Standard + Delay-Load IAT System32 verification, and fast seek-based Authenticode-safe trailer parsing. |
+| `pe_vault` | Authenticated PE section vault using strict Ed25519 signatures (`verify_strict` + `!is_weak()`) and ChaCha20-Poly1305 with keys derived from live `.text` + `.rdata` BLAKE3 digests (`BLAKE3_keyed`), enforcing sealed PE structural/section manifests and customizable/secret-derived section name and wire magic. |
+| `watchdog` | Background integrity thread (`ThreadHideFromDebugger` with bogus-length & query-back validation) with build-seeded jittered re-verification, instant `is_finished()` death detection, condvar wake-ping anti-freeze check, Tier-1 ntdll anti-debug hook promotion, rolling BLAKE3 heartbeat chain, cached snapshot reads, and immediate shutdown on drop. |
+| `envelope` | Ephemeral X25519 (RFC 7748 all-zero rejection) + HKDF-SHA256 + ChaCha20-Poly1305 + strict Ed25519 signed payload unwrapping bound to `kiwi-vm` `ExecutionProof` & `ExecutionContext` (`unwrap_envelope_bound`), decrypting directly into `VirtualLock`'d page-aligned memory zeroized on drop. |
 | `tpm_dpop` | Non-exportable ECDSA P-256 device identity key stored in Windows CNG (`Microsoft Platform Crypto Provider` TPM 2.0 with software KSP fallback) for request- and integrity-bound DPoP signatures. |
-| `hwid` & `dpapi` | Native Win32 4-component hardware fingerprint (SMBIOS Type 1/2, `MachineGuid`, volume serial, CPUID) and `CryptProtectData` / `CryptUnprotectData` session sealing with volatile zeroization. |
-| `cff`, `obf`, `kiwi-obf-macro` | Compile-time `#[kiwi_obf]` 12-state CFG flattener (shuffled dispatcher arms, 3 state encodings, 6 number-theoretic opaque predicate families), `cff_flatten!` macro, and per-callsite 3-share `obf_str!` / `obf_bytes!` macros backed by `Zeroizing`. |
+| `hwid` & `dpapi` | Native Win32 4-component hardware fingerprint (SMBIOS Type 1/2, `MachineGuid`, volume serial, CPUID), build-stable `derive_local_storage_key` (survives binary updates), and `CryptProtectData` / `CryptUnprotectData` session sealing with volatile zeroization. |
+| `cff`, `obf`, `kiwi-obf-macro` | Zero-`unsafe` statement-level AST CFG flattener (`#[kiwi_obf]`, `#[kiwi_obf(heavy)]`) with rolling data-flow state masks, `cff_flatten!`, `obf_str!`, `obf_bytes!`, `obf_wstr!`, `obf_cstr!`, `obf_u32!`, `obf_u64!`, and `obf_opaque_true!` / `obf_opaque_false!` macros backed by `Zeroizing`. |
 | `mitigation` | PEB-resolved DLL search-order hardening (`SetDllDirectoryW("")`) and process mitigation policies (`ProcessExtensionPointDisablePolicy`, `ProcessImageLoadPolicy`). |
 
 ## Usage
@@ -34,7 +34,7 @@ Add `kiwi-shield` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.1.0" }
+kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.2.0" }
 ```
 
 ### Initializing the runtime and attesting execution
@@ -80,6 +80,7 @@ Set private build secrets in CI/release builds (never commit them to source cont
 | `KIWI_VM_ATTEST_SECRET_HEX` | 64-character hex (32-byte) secret split-masked at build time for `compute_vm_attest_mac`. Required on release builds. |
 | `KIWI_TRAILER_MAGIC`, `KIWI_VAULT_MAGIC`, `KIWI_VAULT_SECTION` | Optional explicit 1–8 byte overrides for trailer magic, vault magic, and vault PE section name (auto-derived from `KIWI_SHIELD_BUILD_SECRET` when unset). |
 | `KIWI_ALLOW_DEV_ATTEST_SECRET=1` | Allows local non-CI release test builds to use the placeholder dev attestation key. |
+| `KIWI_SHIELD_REQUIRE_SECRET=1` | Fails release builds closed when `KIWI_SHIELD_BUILD_SECRET` is unset (recommended in CI). |
 | `KIWI_SHIELD_BUILD_SEED` | Optional 64-bit hex seed for reproducible builds under a given secret. |
 
 ## Requirements & Testing

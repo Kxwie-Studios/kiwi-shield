@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.2.0
+
+### Added
+- Statement-level AST CFG flattening (`#[kiwi_obf]`, `#[kiwi_obf(heavy)]`) with rolling data-flow state masks, zero `unsafe` (`#![forbid(unsafe_code)]` compatible), and new proc-macros (`obf_bytes!`, `obf_wstr!`, `obf_cstr!`, `obf_u32!`, `obf_u64!`, `obf_opaque_true!`, `obf_opaque_false!`).
+- Context-bound VM attestation (`compute_vm_attest_mac_bound`) and envelope unwrapping (`unwrap_envelope_bound`) paired with `kiwi-vm v1.2.0`.
+- PE structural integrity digest (EntryPoint, DllCharacteristics, critical DataDirectories, non-vault sections, `.pdata`), `.text` slack-cave & LoadConfig CFG pointer verification, Delay-Load IAT + System32 PEB target validation, tiered 24-byte `ntdll.dll` stub checking, and fast seek-based trailer loading.
+- Zero-syscall `KUSER_SHARED_DATA` debugger/SpeedHack checks, `PEB->ProcessHeap` debug flag scan, multi-thread `DR0`–`DR3`/`DR7` scan, parent-process & Frida thread-name passive probes, and bogus-length + query-back `ThreadHideFromDebugger`.
+- Zero-IAT `monitor_guard` using compile-time hashed processes, `QueryDosDeviceW` probes, aligned ETW denylist, and localhost MITM proxy soft check.
+- `KIWI_SHIELD_REQUIRE_SECRET=1` CI enforcement, `verify_strict()` + `!is_weak()` Ed25519 checks, and `zeroize` features across cryptographic crates.
+
+### Fixed
+- Decoupled `derive_local_storage_key()` from build-volatile `.kwsec` random padding so local rollback stores remain readable across binary updates (with `derive_legacy_vault_storage_key()` migration helper).
+- Fixed Windows `CryptProtectData`/`CryptUnprotectData` empty-buffer handling, `NtQueryInformationProcess(ProcessDebugObjectHandle)` handle cleanup, and Windows API-set / `#ordinal` forwarder resolution in `api_resolver`.
+- Hardened `watchdog` against `SuspendThread` freeze attacks using condvar wake-pings without S0ix sleep false positives.
+
 ## v1.1.0
 
 ### Added

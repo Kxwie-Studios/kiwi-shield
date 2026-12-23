@@ -7,7 +7,7 @@ members = [
 
 [package]
 name = "kiwi-shield"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 authors = ["Lukas Seidl <lukas.seidl1304@icloud.com>"]
 license = "MIT"
@@ -18,11 +18,11 @@ categories = ["os::windows-apis", "cryptography"]
 
 [dependencies]
 kiwi-obf-macro = { path = "macros/kiwi-obf-macro" }
-kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", tag = "v1.1.0" }
+kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", tag = "v1.2.0" }
 base64 = "0.22"
-blake3 = "1.5"
+blake3 = { version = "1.5", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 hex = "0.4"
 hkdf = "0.12"
 rand = "0.8"
@@ -30,11 +30,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [build-dependencies]
-blake3 = "1.5"
+blake3 = { version = "1.5", features = ["zeroize"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

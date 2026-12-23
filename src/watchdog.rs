@@ -1,6 +1,8 @@
+#[cfg(not(debug_assertions))]
+use crate::anti_debug::FLAG_WATCHDOG_FROZEN;
 use crate::anti_debug::{
     hide_current_thread_from_debugger, probe_debug_flags, probe_soft_telemetry_flags,
-    FLAG_IAT_HOOKED, FLAG_NTDLL_HOOKED,
+    FLAG_IAT_HOOKED, FLAG_NTDLL_HOOKED, FLAG_RDATA_TAMPER,
 };
 use crate::pe_integrity::{capture_live_pe_integrity, PeIntegritySnapshot};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,9 +52,8 @@ impl IntegrityWatchdog {
         let c_clone = Arc::clone(&chain);
         let snap_clone = Arc::clone(&latest_snapshot);
 
-        let thread_name = crate::obf_str!("worker-io");
+        // Omit custom thread name so the integrity watchdog isn't trivially spotlighted in Process Hacker
         let join_handle = std::thread::Builder::new()
-            .name(thread_name.to_string())
             .spawn(move || {
                 let _ = hide_current_thread_from_debugger();
                 let mut jitter_state: u64 =
@@ -70,17 +71,25 @@ impl IntegrityWatchdog {
 
                     match capture_live_pe_integrity() {
                         Ok(snap) => {
-                            if snap.text_blake3 != expected_pe_hash {
+                            if snap.text_blake3 != expected_pe_hash
+                                || snap.text_slack_tampered
+                                || snap.cfg_pointer_tampered
+                            {
                                 hard_mask |= WATCHDOG_FLAG_TEXT_DRIFT;
                             }
                             if snap.rdata_size > 0 && snap.rdata_blake3 != expected_rdata_hash {
-                                hard_mask |= WATCHDOG_FLAG_RDATA_DRIFT;
+                                hard_mask |= WATCHDOG_FLAG_RDATA_DRIFT | FLAG_RDATA_TAMPER;
                             }
                             if snap.iat_hook_suspects > 0 {
                                 hard_mask |= FLAG_IAT_HOOKED;
                             }
+                            // Tier-1 anti-debug ntdll hooks (ScyllaHide / TitanHide / Frida) are HARD tamper!
+                            if snap.ntdll_antidebug_hook_suspects > 0 {
+                                hard_mask |= FLAG_NTDLL_HOOKED;
+                            }
                             hard_mask |= probe_debug_flags(snap.inline_hook_suspects);
 
+                            // Tier-2 general ntdll hooks (AV/EDR memory hooks) remain soft telemetry
                             if snap.ntdll_hook_suspects > 0 {
                                 soft_mask |= FLAG_NTDLL_HOOKED;
                             }
@@ -106,7 +115,7 @@ impl IntegrityWatchdog {
                     #[cfg(debug_assertions)]
                     let _ = (&l_clone, hard_mask);
 
-                    let beat_no = h_clone.fetch_add(1, Ordering::Relaxed) + 1;
+                    let beat_no = h_clone.fetch_add(1, Ordering::Release) + 1;
                     let elapsed_ms = spawn_instant.elapsed().as_millis() as u64;
                     b_clone.store(elapsed_ms, Ordering::Release);
 
@@ -169,21 +178,62 @@ impl IntegrityWatchdog {
     }
 
     pub fn heartbeats(&self) -> u64 {
-        self.heartbeat_count.load(Ordering::Relaxed)
+        self.heartbeat_count.load(Ordering::Acquire)
     }
 
     pub fn heartbeat_chain(&self) -> u64 {
         self.heartbeat_chain.load(Ordering::Acquire)
     }
 
+    /// Detects `TerminateThread` in 0 ms (`is_finished()`) and `SuspendThread` in <= 1.5 s
+    /// via an active wake-ping — while preventing S0ix Modern Standby / Hibernate wake false positives!
     pub fn is_frozen(&self) -> bool {
+        // 1. Instant thread-death detection (spawn failure or TerminateThread)
+        match self.join_handle {
+            None => {
+                #[cfg(not(debug_assertions))]
+                self.latched_tamper_mask
+                    .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
+                return true;
+            }
+            Some(ref h) if h.is_finished() => {
+                #[cfg(not(debug_assertions))]
+                self.latched_tamper_mask
+                    .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
+                return true;
+            }
+            _ => {}
+        }
+
         let last = self.last_beat_elapsed_ms.load(Ordering::Acquire);
         let now = self.spawn_instant.elapsed().as_millis() as u64;
-        if now.saturating_sub(last) > 25_000 {
+        if now.saturating_sub(last) > 12_000 {
+            // Wake the watchdog condvar: if the PC just resumed from S0ix/Hibernate, the thread
+            // immediately wakes and advances `heartbeat_count`; if suspended via SuspendThread, it won't!
+            let before_beats = self.heartbeat_count.load(Ordering::Acquire);
+            let (_, ref cvar) = *self.stop_signal;
+            cvar.notify_one();
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < deadline {
+                if self.heartbeat_count.load(Ordering::Acquire) > before_beats {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            #[cfg(not(debug_assertions))]
+            self.latched_tamper_mask
+                .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
             return true;
         }
+
         let beats = self.heartbeat_count.load(Ordering::Acquire);
-        beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed
+        if beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed {
+            #[cfg(not(debug_assertions))]
+            self.latched_tamper_mask
+                .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
+            return true;
+        }
+        false
     }
 }
 

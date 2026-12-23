@@ -20,6 +20,14 @@ pub struct PeIntegritySnapshot {
     pub inline_hook_suspects: u32,
     pub ntdll_hook_suspects: u32,
     pub iat_hook_suspects: u32,
+    #[serde(default)]
+    pub ntdll_antidebug_hook_suspects: u32,
+    #[serde(default)]
+    pub pe_structural_blake3: [u8; 32],
+    #[serde(default)]
+    pub text_slack_tampered: bool,
+    #[serde(default)]
+    pub cfg_pointer_tampered: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +38,8 @@ pub struct PeDiskSectionHashes {
     pub rdata_rva: u32,
     pub rdata_size: u32,
     pub rdata_blake3: [u8; 32],
+    pub pe_structural_blake3: [u8; 32],
+    pub has_rwx_section: bool,
 }
 
 pub const TRAILER_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_MAGIC;
@@ -80,7 +90,11 @@ struct SectionRec {
     rva: u32,
     raw_size: u32,
     raw_ptr: u32,
+    characteristics: u32,
 }
+
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 fn rva_to_file_off(sections: &[SectionRec], rva: u32) -> Option<usize> {
     for s in sections {
@@ -151,6 +165,44 @@ fn apply_reloc_undo(buf: &mut [u8], sec_rva: u32, reloc_bytes: &[u8], delta: u64
     }
 }
 
+/// Computes a canonical structural BLAKE3 digest over PE entry point, DllCharacteristics,
+/// critical DataDirectories (Import, Reloc, TLS, LoadConfig, IAT, DelayImport — excluding
+/// CheckSum and SecurityDirectory so Authenticode signing stays valid), all non-vault section
+/// descriptors, and the `.pdata` exception/unwind table bytes.
+fn compute_structural_digest(
+    entry_rva: u32,
+    dll_chars: u16,
+    dirs: [(u32, u32); 6],
+    sections: &[SectionRec],
+    pdata_bytes: &[u8],
+    vault_sec_name: &[u8; 8],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let tag = crate::obf_bytes!(*b"KWSTRUCT2");
+    h.update(&*tag);
+    h.update(&entry_rva.to_le_bytes());
+    h.update(&dll_chars.to_le_bytes());
+    for (rva, sz) in dirs {
+        h.update(&rva.to_le_bytes());
+        h.update(&sz.to_le_bytes());
+    }
+    let mut non_vault_count: u32 = 0;
+    for s in sections {
+        if &s.name == vault_sec_name {
+            continue;
+        }
+        non_vault_count += 1;
+        h.update(&s.name);
+        h.update(&s.vsize.to_le_bytes());
+        h.update(&s.rva.to_le_bytes());
+        h.update(&s.characteristics.to_le_bytes());
+    }
+    h.update(&non_vault_count.to_le_bytes());
+    h.update(&(pdata_bytes.len() as u32).to_le_bytes());
+    h.update(pdata_bytes);
+    *h.finalize().as_bytes()
+}
+
 pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, IntegrityError> {
     if pe.len() < 0x100 || pe[0] != b'M' || pe[1] != b'Z' {
         return Err(IntegrityError::InvalidPeHeader);
@@ -178,6 +230,8 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
     }
     let magic = u16::from_le_bytes(pe[opt_off..opt_off + 2].try_into().unwrap());
     let is_pe32_plus = magic == 0x20B;
+    let entry_rva = u32::from_le_bytes(pe[opt_off + 16..opt_off + 20].try_into().unwrap());
+    let dll_chars = u16::from_le_bytes(pe[opt_off + 70..opt_off + 72].try_into().unwrap());
     let preferred_base = if is_pe32_plus {
         u64::from_le_bytes(pe[opt_off + 24..opt_off + 32].try_into().unwrap())
     } else {
@@ -188,8 +242,16 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
 
     let read_dd = |idx: usize| -> (u32, u32) {
         if idx < num_dd && dd_off + (idx + 1) * 8 <= pe.len() {
-            let rva = u32::from_le_bytes(pe[dd_off + idx * 8..dd_off + idx * 8 + 4].try_into().unwrap());
-            let sz = u32::from_le_bytes(pe[dd_off + idx * 8 + 4..dd_off + idx * 8 + 8].try_into().unwrap());
+            let rva = u32::from_le_bytes(
+                pe[dd_off + idx * 8..dd_off + idx * 8 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let sz = u32::from_le_bytes(
+                pe[dd_off + idx * 8 + 4..dd_off + idx * 8 + 8]
+                    .try_into()
+                    .unwrap(),
+            );
             (rva, sz)
         } else {
             (0, 0)
@@ -198,10 +260,13 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
 
     let (imp_rva, imp_size) = read_dd(1);
     let (reloc_rva, reloc_size) = read_dd(5);
+    let (tls_rva, tls_size) = read_dd(9);
     let (lc_rva, lc_size) = read_dd(10);
     let (iat_rva, iat_size) = read_dd(12);
+    let (delay_rva, delay_size) = read_dd(13);
 
     let mut sections = Vec::with_capacity(num_sections);
+    let mut has_rwx_section = false;
     for i in 0..num_sections {
         let s = sec_table_off.saturating_add(i * 40);
         if s + 40 > pe.len() {
@@ -209,12 +274,19 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
         }
         let mut name = [0u8; 8];
         name.copy_from_slice(&pe[s..s + 8]);
+        let chars = u32::from_le_bytes(pe[s + 36..s + 40].try_into().unwrap());
+        if (chars & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE))
+            == (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
+        {
+            has_rwx_section = true;
+        }
         sections.push(SectionRec {
             name,
             vsize: u32::from_le_bytes(pe[s + 8..s + 12].try_into().unwrap()),
             rva: u32::from_le_bytes(pe[s + 12..s + 16].try_into().unwrap()),
             raw_size: u32::from_le_bytes(pe[s + 16..s + 20].try_into().unwrap()),
             raw_ptr: u32::from_le_bytes(pe[s + 20..s + 24].try_into().unwrap()),
+            characteristics: chars,
         });
     }
 
@@ -253,7 +325,7 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
                 if ft_rva != 0 {
                     if let Some(ft_off) = rva_to_file_off(&sections, ft_rva) {
                         let mut count = 0u32;
-                        while ft_off + (count as usize + 1) * 8 <= pe.len() && count < 4096 {
+                        while ft_off + (count as usize + 1) * 8 <= pe.len() && count < 8192 {
                             let val = u64::from_le_bytes(
                                 pe[ft_off + count as usize * 8..ft_off + (count as usize + 1) * 8]
                                     .try_into()
@@ -292,13 +364,29 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
 
     let mut text_info: Option<(u32, u32, [u8; 32])> = None;
     let mut rdata_info: Option<(u32, u32, [u8; 32])> = None;
+    let mut pdata_slice: &[u8] = &[];
 
     for s in &sections {
         let is_text = s.name.starts_with(b".text\0") || &s.name == b".text\0\0\0";
         let is_rdata = s.name.starts_with(b".rdata\0") || &s.name == b".rdata\0\0";
+        let is_pdata = s.name.starts_with(b".pdata\0") || &s.name == b".pdata\0\0";
+
+        if is_pdata {
+            let plen = s.vsize.min(s.raw_size) as usize;
+            let raw_ptr = s.raw_ptr as usize;
+            if raw_ptr.saturating_add(plen) <= pe.len() {
+                pdata_slice = &pe[raw_ptr..raw_ptr + plen];
+            }
+            continue;
+        }
         if !is_text && !is_rdata {
             continue;
         }
+        // Reject duplicate .text or .rdata section headers (prevents section-smuggling)
+        if (is_text && text_info.is_some()) || (is_rdata && rdata_info.is_some()) {
+            return Err(IntegrityError::InvalidPeHeader);
+        }
+
         let hash_len = s.vsize.min(s.raw_size) as usize;
         let raw_ptr = s.raw_ptr as usize;
         if raw_ptr.saturating_add(hash_len) > pe.len() {
@@ -317,6 +405,23 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
         }
     }
 
+    let vault_name = crate::obf_bytes!(crate::shield_gen::SHIELD_VAULT_SECTION);
+    let pe_structural_blake3 = compute_structural_digest(
+        entry_rva,
+        dll_chars,
+        [
+            (imp_rva, imp_size),
+            (reloc_rva, reloc_size),
+            (tls_rva, tls_size),
+            (lc_rva, lc_size),
+            (iat_rva, iat_size),
+            (delay_rva, delay_size),
+        ],
+        &sections,
+        pdata_slice,
+        &vault_name,
+    );
+
     let (text_rva, text_size, text_blake3) = text_info.ok_or(IntegrityError::MissingTextSection)?;
     let (rdata_rva, rdata_size, rdata_blake3) = rdata_info.unwrap_or((0, 0, [0u8; 32]));
     Ok(PeDiskSectionHashes {
@@ -326,30 +431,56 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
         rdata_rva,
         rdata_size,
         rdata_blake3,
+        pe_structural_blake3,
+        has_rwx_section,
     })
+}
+
+/// Validates that a LoadConfig Control Flow Guard function pointer (`GuardCFCheckFunctionPointer`
+/// or `GuardCFDispatchFunctionPointer`), when populated, points into `ntdll.dll` (or inside own image).
+#[cfg(windows)]
+unsafe fn validate_cfg_pointer_in_ntdll(fn_ptr: usize, own_start: usize, own_end: usize) -> bool {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
+    if fn_ptr == 0 {
+        return true;
+    }
+    if fn_ptr >= own_start && fn_ptr < own_end {
+        return true;
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(fn_ptr as *const core::ffi::c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if sz == 0 || mbi.Type != MEM_IMAGE || mbi.AllocationBase.is_null() {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(ntdll) = crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("ntdll.dll")) {
+            return mbi.AllocationBase as *const u8 == ntdll;
+        }
+    }
+    true
 }
 
 #[cfg(windows)]
 pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{
         VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_NOACCESS,
     };
 
     unsafe {
-        let hmod =
-            GetModuleHandleW(PCWSTR::null()).map_err(|_| IntegrityError::MissingModuleBase)?;
-        let base = hmod.0 as *const u8;
-        if base.is_null() {
-            return Err(IntegrityError::MissingModuleBase);
-        }
+        let base = crate::api_resolver::own_image_base().ok_or(IntegrityError::MissingModuleBase)?;
         if *base != b'M' || *base.add(1) != b'Z' {
             return Err(IntegrityError::InvalidPeHeader);
         }
 
-        let e_lfanew = u32::from_le_bytes(*(base.add(0x3C) as *const [u8; 4])) as usize;
-        if e_lfanew > 0x10_0000 {
+        let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
+            base.add(0x3C) as *const [u8; 4],
+        )) as usize;
+        if !(0x40..=0x10_0000).contains(&e_lfanew) {
             return Err(IntegrityError::InvalidPeHeader);
         }
         let nt = base.add(e_lfanew);
@@ -357,20 +488,35 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             return Err(IntegrityError::InvalidPeHeader);
         }
 
-        let num_sections = u16::from_le_bytes(*(nt.add(6) as *const [u8; 2])) as usize;
-        let opt_hdr_size = u16::from_le_bytes(*(nt.add(20) as *const [u8; 2])) as usize;
+        let num_sections =
+            u16::from_le_bytes(core::ptr::read_unaligned(nt.add(6) as *const [u8; 2])) as usize;
+        let opt_hdr_size =
+            u16::from_le_bytes(core::ptr::read_unaligned(nt.add(20) as *const [u8; 2])) as usize;
         let opt = nt.add(24);
-        let magic = u16::from_le_bytes(*(opt as *const [u8; 2]));
+        let magic = u16::from_le_bytes(core::ptr::read_unaligned(opt as *const [u8; 2]));
         let is_pe32_plus = magic == 0x20B;
-        let size_of_image = u32::from_le_bytes(*(opt.add(56) as *const [u8; 4])) as usize;
+        let entry_rva =
+            u32::from_le_bytes(core::ptr::read_unaligned(opt.add(16) as *const [u8; 4]));
+        let size_of_image =
+            u32::from_le_bytes(core::ptr::read_unaligned(opt.add(56) as *const [u8; 4])) as usize;
+        let dll_chars =
+            u16::from_le_bytes(core::ptr::read_unaligned(opt.add(70) as *const [u8; 2]));
         let live_base = base as usize as u64;
+        let own_start = base as usize;
+        let own_end = own_start.saturating_add(size_of_image);
 
         let dd_base = opt.add(if is_pe32_plus { 112 } else { 96 });
-        let num_dd = u32::from_le_bytes(*(dd_base.sub(4) as *const [u8; 4])) as usize;
+        let num_dd =
+            u32::from_le_bytes(core::ptr::read_unaligned(dd_base.sub(4) as *const [u8; 4]))
+                as usize;
         let read_dd = |idx: usize| -> (u32, u32) {
             if idx < num_dd {
-                let rva = u32::from_le_bytes(*(dd_base.add(idx * 8) as *const [u8; 4]));
-                let sz = u32::from_le_bytes(*(dd_base.add(idx * 8 + 4) as *const [u8; 4]));
+                let rva = u32::from_le_bytes(core::ptr::read_unaligned(
+                    dd_base.add(idx * 8) as *const [u8; 4],
+                ));
+                let sz = u32::from_le_bytes(core::ptr::read_unaligned(
+                    dd_base.add(idx * 8 + 4) as *const [u8; 4],
+                ));
                 (rva, sz)
             } else {
                 (0, 0)
@@ -379,17 +525,26 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
 
         let (imp_rva, imp_size) = read_dd(1);
         let (reloc_rva, reloc_size) = read_dd(5);
+        let (tls_rva, tls_size) = read_dd(9);
         let (lc_rva, lc_size) = read_dd(10);
         let (iat_rva, iat_size) = read_dd(12);
+        let (delay_rva, delay_size) = read_dd(13);
 
-        let reloc_slice: &[u8] = if reloc_rva != 0 && reloc_size >= 8 {
+        let reloc_slice: &[u8] = if reloc_rva != 0
+            && reloc_size >= 8
+            && (reloc_rva as usize).saturating_add(reloc_size as usize) <= size_of_image
+        {
             let mut mbi = MEMORY_BASIC_INFORMATION::default();
             let q = VirtualQuery(
                 Some(base.add(reloc_rva as usize).cast()),
                 &mut mbi,
                 core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             );
-            if q > 0 && mbi.State == MEM_COMMIT && mbi.Protect != PAGE_NOACCESS {
+            if q > 0
+                && mbi.State == MEM_COMMIT
+                && (mbi.Protect.0 & 0xFF) != PAGE_NOACCESS.0
+                && mbi.RegionSize >= reloc_size as usize
+            {
                 core::slice::from_raw_parts(base.add(reloc_rva as usize), reloc_size as usize)
             } else {
                 &[]
@@ -402,19 +557,28 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
         if iat_rva != 0 && iat_size != 0 {
             zero_ranges.push((iat_rva, iat_size));
         }
-        if is_pe32_plus && imp_rva != 0 && imp_size >= 20 {
+        if is_pe32_plus
+            && imp_rva != 0
+            && imp_size >= 20
+            && (imp_rva as usize).saturating_add(imp_size as usize) <= size_of_image
+        {
             let max_descs = (imp_size as usize / 20).min(256);
             for d in 0..max_descs {
                 let desc = base.add(imp_rva as usize + d * 20);
-                let name_rva = u32::from_le_bytes(*(desc.add(12) as *const [u8; 4]));
-                let ft_rva = u32::from_le_bytes(*(desc.add(16) as *const [u8; 4]));
+                let name_rva =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc.add(12) as *const [u8; 4]));
+                let ft_rva =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc.add(16) as *const [u8; 4]));
                 if name_rva == 0 && ft_rva == 0 {
                     break;
                 }
-                if ft_rva != 0 {
+                if ft_rva != 0 && (ft_rva as usize) < size_of_image {
                     let thunk_ptr = base.add(ft_rva as usize) as *const u64;
+                    let max_t = ((size_of_image - ft_rva as usize) / 8).min(8192);
                     let mut count = 0u32;
-                    while count < 4096 && *thunk_ptr.add(count as usize) != 0 {
+                    while (count as usize) < max_t
+                        && core::ptr::read_unaligned(thunk_ptr.add(count as usize)) != 0
+                    {
                         count += 1;
                     }
                     if count > 0 {
@@ -423,37 +587,109 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
                 }
             }
         }
-        if is_pe32_plus && lc_rva != 0 && lc_size >= 128 {
+
+        let mut cfg_pointer_tampered = false;
+        if is_pe32_plus
+            && lc_rva != 0
+            && lc_size >= 128
+            && (lc_rva as usize).saturating_add(128) <= size_of_image
+        {
             let lc_ptr = base.add(lc_rva as usize);
             for field_off in [112usize, 120usize] {
-                let va = u64::from_le_bytes(*(lc_ptr.add(field_off) as *const [u8; 8]));
+                let va = u64::from_le_bytes(core::ptr::read_unaligned(
+                    lc_ptr.add(field_off) as *const [u8; 8],
+                ));
                 if va > live_base && va - live_base <= u32::MAX as u64 {
+                    let ptr_rva = (va - live_base) as usize;
+                    if ptr_rva.saturating_add(8) <= size_of_image {
+                        let target_fn = core::ptr::read_unaligned(
+                            base.add(ptr_rva) as *const usize,
+                        );
+                        if !validate_cfg_pointer_in_ntdll(target_fn, own_start, own_end) {
+                            cfg_pointer_tampered = true;
+                        }
+                    }
                     zero_ranges.push(((va - live_base) as u32, 8));
                 }
             }
         }
 
         let sec_table = nt.add(24 + opt_hdr_size);
+        let mut sec_recs = Vec::with_capacity(num_sections);
         let mut text_res: Option<([u8; 32], u32)> = None;
         let mut rdata_res: Option<([u8; 32], u32)> = None;
+        let mut pdata_slice: &[u8] = &[];
+        let mut text_slack_tampered = false;
 
         for i in 0..num_sections {
             let sec = sec_table.add(i * 40);
-            let name = core::slice::from_raw_parts(sec, 8);
-            let is_text = name.starts_with(b".text\0") || name == b".text\0\0\0";
-            let is_rdata = name.starts_with(b".rdata\0") || name == b".rdata\0\0";
+            let mut name = [0u8; 8];
+            name.copy_from_slice(core::slice::from_raw_parts(sec, 8));
+            let virtual_size =
+                u32::from_le_bytes(core::ptr::read_unaligned(sec.add(8) as *const [u8; 4]));
+            let virtual_addr =
+                u32::from_le_bytes(core::ptr::read_unaligned(sec.add(12) as *const [u8; 4]));
+            let raw_size =
+                u32::from_le_bytes(core::ptr::read_unaligned(sec.add(16) as *const [u8; 4]));
+            let raw_ptr =
+                u32::from_le_bytes(core::ptr::read_unaligned(sec.add(20) as *const [u8; 4]));
+            let chars =
+                u32::from_le_bytes(core::ptr::read_unaligned(sec.add(36) as *const [u8; 4]));
+
+            sec_recs.push(SectionRec {
+                name,
+                vsize: virtual_size,
+                rva: virtual_addr,
+                raw_size,
+                raw_ptr,
+                characteristics: chars,
+            });
+
+            let is_text = name.starts_with(b".text\0") || &name == b".text\0\0\0";
+            let is_rdata = name.starts_with(b".rdata\0") || &name == b".rdata\0\0";
+            let is_pdata = name.starts_with(b".pdata\0") || &name == b".pdata\0\0";
+
+            if is_pdata {
+                let plen = virtual_size.min(raw_size) as usize;
+                if (virtual_addr as usize).saturating_add(plen) <= size_of_image {
+                    pdata_slice =
+                        core::slice::from_raw_parts(base.add(virtual_addr as usize), plen);
+                }
+                continue;
+            }
             if !is_text && !is_rdata {
                 continue;
             }
-            let virtual_size = u32::from_le_bytes(*(sec.add(8) as *const [u8; 4]));
-            let virtual_addr = u32::from_le_bytes(*(sec.add(12) as *const [u8; 4]));
-            let raw_size = u32::from_le_bytes(*(sec.add(16) as *const [u8; 4]));
+            if (is_text && text_res.is_some()) || (is_rdata && rdata_res.is_some()) {
+                return Err(IntegrityError::InvalidPeHeader);
+            }
+
             let hash_len = virtual_size.min(raw_size) as usize;
             if (virtual_addr as usize).saturating_add(hash_len) > size_of_image {
                 return Err(IntegrityError::InvalidPeHeader);
             }
             let live_slice =
                 core::slice::from_raw_parts(base.add(virtual_addr as usize), hash_len);
+
+            // Code-cave defense: verify trailing executable page slack after `.text` contains
+            // only clean padding bytes (`0x00`, `0xCC`, or `0x90`), catching trampoline injection!
+            if is_text {
+                let page_end = (virtual_addr as usize)
+                    .saturating_add(hash_len)
+                    .saturating_add(4095)
+                    & !4095;
+                let slack_start = (virtual_addr as usize).saturating_add(hash_len);
+                let slack_end = page_end.min(size_of_image);
+                if slack_end > slack_start {
+                    let slack = core::slice::from_raw_parts(
+                        base.add(slack_start),
+                        slack_end - slack_start,
+                    );
+                    if slack.iter().any(|&b| b != 0x00 && b != 0xCC && b != 0x90) {
+                        text_slack_tampered = true;
+                    }
+                }
+            }
 
             let mut buf = live_slice.to_vec();
             apply_reloc_undo(&mut buf, virtual_addr, reloc_slice, live_base);
@@ -468,11 +704,28 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             }
         }
 
+        let vault_name = crate::obf_bytes!(crate::shield_gen::SHIELD_VAULT_SECTION);
+        let pe_structural_blake3 = compute_structural_digest(
+            entry_rva,
+            dll_chars,
+            [
+                (imp_rva, imp_size),
+                (reloc_rva, reloc_size),
+                (tls_rva, tls_size),
+                (lc_rva, lc_size),
+                (iat_rva, iat_size),
+                (delay_rva, delay_size),
+            ],
+            &sec_recs,
+            pdata_slice,
+            &vault_name,
+        );
+
         let (text_blake3, text_size) = text_res.ok_or(IntegrityError::MissingTextSection)?;
         let (rdata_blake3, rdata_size) = rdata_res.unwrap_or(([0u8; 32], 0));
         let suspects = scan_prologue_hooks();
-        let ntdll_suspects = verify_ntdll_syscall_stubs();
-        let iat_suspects = verify_iat_integrity(base, nt);
+        let (ntdll_antidebug_suspects, ntdll_total_suspects) = verify_ntdll_syscall_stubs_tiered();
+        let iat_suspects = verify_iat_integrity(base, nt, size_of_image);
 
         Ok(PeIntegritySnapshot {
             text_blake3,
@@ -480,231 +733,418 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             rdata_blake3,
             rdata_size,
             inline_hook_suspects: suspects,
-            ntdll_hook_suspects: ntdll_suspects,
+            ntdll_hook_suspects: ntdll_total_suspects,
             iat_hook_suspects: iat_suspects,
+            ntdll_antidebug_hook_suspects: ntdll_antidebug_suspects,
+            pe_structural_blake3,
+            text_slack_tampered,
+            cfg_pointer_tampered,
         })
     }
 }
 
 #[cfg(windows)]
-unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8) -> u32 {
+unsafe fn check_iat_thunk_address(
+    fn_addr: usize,
+    is_security_dll: bool,
+    trusted_sys_bases: &[*const u8],
+) -> bool {
     use windows::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
     };
 
-    let opt_magic = u16::from_le_bytes(*(nt.add(24) as *const [u8; 2]));
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(fn_addr as *const core::ffi::c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if sz == 0 || mbi.Type != MEM_IMAGE {
+        return false;
+    }
+    let raw_prot = mbi.Protect.0;
+    let base_prot = raw_prot & 0xFF;
+    if (raw_prot & PAGE_GUARD.0) != 0
+        || base_prot == PAGE_EXECUTE_READWRITE.0
+        || base_prot == PAGE_EXECUTE_WRITECOPY.0
+        || base_prot == PAGE_NOACCESS.0
+    {
+        return false;
+    }
+    // For critical Windows security DLL imports, verify the resolved target actually lives inside
+    // a trusted Windows system module (defeats DLL-backed IAT hijacking!).
+    if is_security_dll && !trusted_sys_bases.is_empty() {
+        let alloc = mbi.AllocationBase as *const u8;
+        if !trusted_sys_bases.contains(&alloc) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+unsafe fn collect_trusted_sys_module_bases() -> Vec<*const u8> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::api_resolver::collect_system32_module_bases()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: usize) -> u32 {
+    let opt = nt.add(24);
+    let opt_magic = u16::from_le_bytes(core::ptr::read_unaligned(opt as *const [u8; 2]));
     if opt_magic != 0x20B {
         return 0;
     }
-    let import_dir_rva = u32::from_le_bytes(*(nt.add(24 + 112 + 8) as *const [u8; 4])) as usize;
-    let import_dir_size = u32::from_le_bytes(*(nt.add(24 + 112 + 12) as *const [u8; 4])) as usize;
-    if import_dir_rva == 0 || import_dir_size < 20 {
-        return 0;
-    }
+    let dd_base = opt.add(112);
+    let num_dd =
+        u32::from_le_bytes(core::ptr::read_unaligned(dd_base.sub(4) as *const [u8; 4])) as usize;
+    let trusted_sys = collect_trusted_sys_module_bases();
+    let salt = crate::shield_gen::SHIELD_BUILD_SALT;
+
+    const SECURITY_DLL_HASHES: [u64; 6] = [
+        crate::mod_hash!("kernel32.dll"),
+        crate::mod_hash!("ntdll.dll"),
+        crate::mod_hash!("advapi32.dll"),
+        crate::mod_hash!("bcrypt.dll"),
+        crate::mod_hash!("ncrypt.dll"),
+        crate::mod_hash!("crypt32.dll"),
+    ];
 
     let mut suspects = 0u32;
-    let mut desc_off = 0usize;
-    let max_descs = (import_dir_size / 20).min(128);
-    for _ in 0..max_descs {
-        let desc = base.add(import_dir_rva + desc_off);
-        let name_rva = u32::from_le_bytes(*(desc.add(12) as *const [u8; 4])) as usize;
-        let first_thunk_rva = u32::from_le_bytes(*(desc.add(16) as *const [u8; 4])) as usize;
-        if name_rva == 0 && first_thunk_rva == 0 {
-            break;
-        }
-        desc_off += 20;
-        if first_thunk_rva == 0 {
-            continue;
-        }
 
-        let thunk_ptr = base.add(first_thunk_rva) as *const usize;
-        for j in 0..512usize {
-            let fn_addr = *thunk_ptr.add(j);
-            if fn_addr == 0 {
-                break;
-            }
-            let mut mbi = MEMORY_BASIC_INFORMATION::default();
-            let sz = VirtualQuery(
-                Some(fn_addr as *const core::ffi::c_void),
-                &mut mbi,
-                core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            );
-            if sz == 0
-                || mbi.Type != MEM_IMAGE
-                || mbi.Protect == PAGE_EXECUTE_READWRITE
-                || mbi.Protect == PAGE_READWRITE
-            {
-                suspects = suspects.saturating_add(1);
+    // 1. Standard Import Table (DataDirectory[1])
+    if num_dd > 1 {
+        let import_dir_rva =
+            u32::from_le_bytes(core::ptr::read_unaligned(dd_base.add(8) as *const [u8; 4]))
+                as usize;
+        let import_dir_size =
+            u32::from_le_bytes(core::ptr::read_unaligned(dd_base.add(12) as *const [u8; 4]))
+                as usize;
+        if import_dir_rva != 0
+            && import_dir_size >= 20
+            && import_dir_rva.saturating_add(import_dir_size) <= size_of_image
+        {
+            let max_descs = (import_dir_size / 20).min(256);
+            for d in 0..max_descs {
+                let desc = base.add(import_dir_rva + d * 20);
+                let name_rva =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc.add(12) as *const [u8; 4]))
+                        as usize;
+                let first_thunk_rva =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc.add(16) as *const [u8; 4]))
+                        as usize;
+                if name_rva == 0 && first_thunk_rva == 0 {
+                    break;
+                }
+                if first_thunk_rva == 0 || first_thunk_rva >= size_of_image {
+                    continue;
+                }
+
+                let is_sec_dll = if name_rva != 0 && name_rva < size_of_image {
+                    let nptr = base.add(name_rva);
+                    let max_n = (size_of_image - name_rva).min(128);
+                    let mut nlen = 0usize;
+                    while nlen < max_n && *nptr.add(nlen) != 0 {
+                        nlen += 1;
+                    }
+                    let mod_h = crate::api_resolver::hash_module_name(
+                        core::slice::from_raw_parts(nptr, nlen),
+                        salt,
+                    );
+                    SECURITY_DLL_HASHES.contains(&mod_h)
+                } else {
+                    false
+                };
+
+                let max_thunks = ((size_of_image - first_thunk_rva) / 8).min(8192);
+                let thunk_ptr = base.add(first_thunk_rva) as *const usize;
+                for j in 0..max_thunks {
+                    let fn_addr = core::ptr::read_unaligned(thunk_ptr.add(j));
+                    if fn_addr == 0 {
+                        break;
+                    }
+                    if !check_iat_thunk_address(fn_addr, is_sec_dll, &trusted_sys) {
+                        suspects = suspects.saturating_add(1);
+                    }
+                }
             }
         }
     }
+
+    // 2. Delay-Load Import Table (DataDirectory[13]) — check already-resolved thunks
+    if num_dd > 13 {
+        let delay_rva =
+            u32::from_le_bytes(core::ptr::read_unaligned(dd_base.add(13 * 8) as *const [u8; 4]))
+                as usize;
+        let delay_size = u32::from_le_bytes(core::ptr::read_unaligned(
+            dd_base.add(13 * 8 + 4) as *const [u8; 4],
+        )) as usize;
+        if delay_rva != 0
+            && delay_size >= 32
+            && delay_rva.saturating_add(delay_size) <= size_of_image
+        {
+            let own_start = base as usize;
+            let own_end = own_start.saturating_add(size_of_image);
+            let max_delay = (delay_size / 32).min(128);
+            for d in 0..max_delay {
+                let desc = base.add(delay_rva + d * 32);
+                let attrs =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc as *const [u8; 4]));
+                let iat_rva =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc.add(12) as *const [u8; 4]))
+                        as usize;
+                if attrs == 0 && iat_rva == 0 {
+                    break;
+                }
+                // RVA-based delay descriptors have bit 0 (dlattrRva) set
+                if (attrs & 1) == 0 || iat_rva == 0 || iat_rva >= size_of_image {
+                    continue;
+                }
+                let max_t = ((size_of_image - iat_rva) / 8).min(2048);
+                let thunk_ptr = base.add(iat_rva) as *const usize;
+                for j in 0..max_t {
+                    let fn_addr = core::ptr::read_unaligned(thunk_ptr.add(j));
+                    if fn_addr == 0 {
+                        break;
+                    }
+                    // Unresolved delay thunks point inside own image stub; resolved ones point to DLL
+                    if fn_addr >= own_start && fn_addr < own_end {
+                        continue;
+                    }
+                    if !check_iat_thunk_address(fn_addr, false, &trusted_sys) {
+                        suspects = suspects.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
     suspects
 }
 
 #[cfg(windows)]
-static CACHED_NTDLL_STUBS: std::sync::OnceLock<Vec<(usize, [u8; 12])>> = std::sync::OnceLock::new();
+const NTDLL_STUB_LEN: usize = 24;
 
 #[cfg(windows)]
-fn load_clean_ntdll_stubs_once() -> &'static [(usize, [u8; 12])] {
-    CACHED_NTDLL_STUBS.get_or_init(|| {
-        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-        let mut sys_buf = [0u16; 260];
-        let sys_len = unsafe { GetSystemDirectoryW(Some(&mut sys_buf)) } as usize;
-        let sys_dir = if sys_len > 0 && sys_len < sys_buf.len() {
-            String::from_utf16_lossy(&sys_buf[..sys_len])
-        } else {
-            crate::obf_str!("C:\\Windows\\System32").to_string()
-        };
-        let ntdll_name = crate::obf_str!("\\ntdll.dll");
-        let disk_path = format!("{sys_dir}{}", ntdll_name.as_str());
-        let Ok(disk) = std::fs::read(&disk_path) else {
-            return Vec::new();
-        };
-        if disk.len() < 0x200 || disk[0] != b'M' || disk[1] != b'Z' {
-            return Vec::new();
-        }
-        let e_lfanew = u32::from_le_bytes(disk[0x3C..0x40].try_into().unwrap_or([0; 4])) as usize;
-        if e_lfanew + 0x108 >= disk.len() || &disk[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
-            return Vec::new();
-        }
-        let num_sections =
-            u16::from_le_bytes(disk[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
-        let opt_hdr_size =
-            u16::from_le_bytes(disk[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
-        let magic = u16::from_le_bytes(disk[e_lfanew + 24..e_lfanew + 26].try_into().unwrap());
-        if magic != 0x20B {
-            return Vec::new();
-        }
-        let export_dir_rva = u32::from_le_bytes(
-            disk[e_lfanew + 24 + 112..e_lfanew + 24 + 116]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let sec_table_off = e_lfanew + 24 + opt_hdr_size;
-
-        let rva_to_off = |rva: usize| -> Option<usize> {
-            for i in 0..num_sections {
-                let s = sec_table_off + i * 40;
-                if s + 40 > disk.len() {
-                    break;
-                }
-                let va = u32::from_le_bytes(disk[s + 12..s + 16].try_into().unwrap()) as usize;
-                let raw_sz = u32::from_le_bytes(disk[s + 16..s + 20].try_into().unwrap()) as usize;
-                let raw_ptr = u32::from_le_bytes(disk[s + 20..s + 24].try_into().unwrap()) as usize;
-                if rva >= va && rva < va.saturating_add(raw_sz) {
-                    return Some(raw_ptr.saturating_add(rva - va));
-                }
-            }
-            None
-        };
-
-        let Some(exp_off) = rva_to_off(export_dir_rva) else {
-            return Vec::new();
-        };
-        if exp_off + 40 > disk.len() {
-            return Vec::new();
-        }
-        let num_names =
-            u32::from_le_bytes(disk[exp_off + 24..exp_off + 28].try_into().unwrap()) as usize;
-        let funcs_rva =
-            u32::from_le_bytes(disk[exp_off + 28..exp_off + 32].try_into().unwrap()) as usize;
-        let names_rva =
-            u32::from_le_bytes(disk[exp_off + 32..exp_off + 36].try_into().unwrap()) as usize;
-        let ords_rva =
-            u32::from_le_bytes(disk[exp_off + 36..exp_off + 40].try_into().unwrap()) as usize;
-
-        let (Some(funcs_off), Some(names_off), Some(ords_off)) = (
-            rva_to_off(funcs_rva),
-            rva_to_off(names_rva),
-            rva_to_off(ords_rva),
-        ) else {
-            return Vec::new();
-        };
-
-        let salt = crate::shield_gen::SHIELD_BUILD_SALT;
-        let target_hashes: [u64; 15] = [
-            crate::api_hash!("NtQueryInformationProcess"),
-            crate::api_hash!("NtSetInformationThread"),
-            crate::api_hash!("NtGetContextThread"),
-            crate::api_hash!("NtQueryVirtualMemory"),
-            crate::api_hash!("NtClose"),
-            crate::api_hash!("NtProtectVirtualMemory"),
-            crate::api_hash!("NtQuerySystemInformation"),
-            crate::api_hash!("NtAllocateVirtualMemory"),
-            crate::api_hash!("NtReadVirtualMemory"),
-            crate::api_hash!("NtWriteVirtualMemory"),
-            crate::api_hash!("NtCreateKey"),
-            crate::api_hash!("NtOpenKey"),
-            crate::api_hash!("NtOpenKeyEx"),
-            crate::api_hash!("NtSetValueKey"),
-            crate::api_hash!("NtDeleteValueKey"),
-        ];
-
-        let mut pairs = Vec::with_capacity(target_hashes.len());
-        for idx in 0..num_names {
-            let n_ptr_off = names_off.saturating_add(idx * 4);
-            if n_ptr_off + 4 > disk.len() {
-                break;
-            }
-            let name_rva =
-                u32::from_le_bytes(disk[n_ptr_off..n_ptr_off + 4].try_into().unwrap()) as usize;
-            let Some(name_off) = rva_to_off(name_rva) else {
-                continue;
-            };
-            if name_off >= disk.len() {
-                continue;
-            }
-            let end = disk[name_off..].iter().position(|&b| b == 0).unwrap_or(0);
-            let sym_bytes = &disk[name_off..name_off + end];
-            let sym_hash = crate::api_resolver::hash_export_name(sym_bytes, salt);
-            if !target_hashes.contains(&sym_hash) {
-                continue;
-            }
-            let ord_off = ords_off.saturating_add(idx * 2);
-            if ord_off + 2 > disk.len() {
-                continue;
-            }
-            let ord = u16::from_le_bytes(disk[ord_off..ord_off + 2].try_into().unwrap()) as usize;
-            let fn_rva_off = funcs_off.saturating_add(ord * 4);
-            if fn_rva_off + 4 > disk.len() {
-                continue;
-            }
-            let fn_rva =
-                u32::from_le_bytes(disk[fn_rva_off..fn_rva_off + 4].try_into().unwrap()) as usize;
-            let Some(fn_disk_off) = rva_to_off(fn_rva) else {
-                continue;
-            };
-            if fn_disk_off + 12 > disk.len() {
-                continue;
-            }
-            let mut stub = [0u8; 12];
-            stub.copy_from_slice(&disk[fn_disk_off..fn_disk_off + 12]);
-            let live_opt = unsafe {
-                crate::api_resolver::resolve_export_by_hash(crate::mod_hash!("ntdll.dll"), sym_hash)
-            };
-            if let Some(live_ptr) = live_opt {
-                pairs.push((live_ptr as usize, stub));
-            }
-        }
-        pairs
-    })
+#[derive(Clone, Copy)]
+struct NtdllStubRec {
+    live_addr: usize,
+    disk_stub: [u8; NTDLL_STUB_LEN],
+    is_tier1_antidebug: bool,
 }
 
 #[cfg(windows)]
-#[kiwi_obf_macro::kiwi_obf]
-pub fn verify_ntdll_syscall_stubs() -> u32 {
-    let stubs = load_clean_ntdll_stubs_once();
-    if stubs.is_empty() {
-        return 1;
-    }
-    let mut mismatches = 0u32;
-    for &(live_addr, ref disk_stub) in stubs {
-        let mem_stub = unsafe { core::slice::from_raw_parts(live_addr as *const u8, 12) };
-        if mem_stub != disk_stub {
-            mismatches += 1;
+static CACHED_NTDLL_STUBS: std::sync::Mutex<Option<Vec<NtdllStubRec>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn load_clean_ntdll_stubs() -> Vec<NtdllStubRec> {
+    if let Ok(guard) = CACHED_NTDLL_STUBS.lock() {
+        if let Some(ref cached) = *guard {
+            if !cached.is_empty() {
+                return cached.clone();
+            }
         }
     }
-    mismatches
+
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut sys_buf = [0u16; 260];
+    let sys_len = unsafe { GetSystemDirectoryW(Some(&mut sys_buf)) } as usize;
+    let sys_dir = if sys_len > 0 && sys_len < sys_buf.len() {
+        String::from_utf16_lossy(&sys_buf[..sys_len])
+    } else {
+        crate::obf_str!("C:\\Windows\\System32").to_string()
+    };
+    let ntdll_name = crate::obf_str!("\\ntdll.dll");
+    let disk_path = format!("{sys_dir}{}", ntdll_name.as_str());
+    let Ok(disk) = std::fs::read(&disk_path) else {
+        return Vec::new();
+    };
+    if disk.len() < 0x200 || disk[0] != b'M' || disk[1] != b'Z' {
+        return Vec::new();
+    }
+    let e_lfanew = u32::from_le_bytes(disk[0x3C..0x40].try_into().unwrap_or([0; 4])) as usize;
+    if e_lfanew + 0x108 >= disk.len() || &disk[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Vec::new();
+    }
+    let num_sections =
+        u16::from_le_bytes(disk[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_hdr_size =
+        u16::from_le_bytes(disk[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let magic = u16::from_le_bytes(disk[e_lfanew + 24..e_lfanew + 26].try_into().unwrap());
+    if magic != 0x20B {
+        return Vec::new();
+    }
+    let export_dir_rva = u32::from_le_bytes(
+        disk[e_lfanew + 24 + 112..e_lfanew + 24 + 116]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let sec_table_off = e_lfanew + 24 + opt_hdr_size;
+
+    let rva_to_off = |rva: usize| -> Option<usize> {
+        for i in 0..num_sections {
+            let s = sec_table_off + i * 40;
+            if s + 40 > disk.len() {
+                break;
+            }
+            let va = u32::from_le_bytes(disk[s + 12..s + 16].try_into().unwrap()) as usize;
+            let raw_sz = u32::from_le_bytes(disk[s + 16..s + 20].try_into().unwrap()) as usize;
+            let raw_ptr = u32::from_le_bytes(disk[s + 20..s + 24].try_into().unwrap()) as usize;
+            if rva >= va && rva < va.saturating_add(raw_sz) {
+                return Some(raw_ptr.saturating_add(rva - va));
+            }
+        }
+        None
+    };
+
+    let Some(exp_off) = rva_to_off(export_dir_rva) else {
+        return Vec::new();
+    };
+    if exp_off + 40 > disk.len() {
+        return Vec::new();
+    }
+    let num_names =
+        u32::from_le_bytes(disk[exp_off + 24..exp_off + 28].try_into().unwrap()) as usize;
+    let funcs_rva =
+        u32::from_le_bytes(disk[exp_off + 28..exp_off + 32].try_into().unwrap()) as usize;
+    let names_rva =
+        u32::from_le_bytes(disk[exp_off + 32..exp_off + 36].try_into().unwrap()) as usize;
+    let ords_rva =
+        u32::from_le_bytes(disk[exp_off + 36..exp_off + 40].try_into().unwrap()) as usize;
+
+    let (Some(funcs_off), Some(names_off), Some(ords_off)) = (
+        rva_to_off(funcs_rva),
+        rva_to_off(names_rva),
+        rva_to_off(ords_rva),
+    ) else {
+        return Vec::new();
+    };
+
+    let salt = crate::shield_gen::SHIELD_BUILD_SALT;
+    // Tier-1: Anti-debug syscalls (hooking these is ScyllaHide/TitanHide/Frida hard tamper!)
+    let tier1_hashes: [u64; 7] = [
+        crate::api_hash!("NtQueryInformationProcess"),
+        crate::api_hash!("NtSetInformationThread"),
+        crate::api_hash!("NtGetContextThread"),
+        crate::api_hash!("NtSetContextThread"),
+        crate::api_hash!("NtQuerySystemInformation"),
+        crate::api_hash!("NtQueryInformationThread"),
+        crate::api_hash!("NtQueryObject"),
+    ];
+    // Tier-2: Memory/registry syscalls (may be hooked by EDR/AV/overlays — soft telemetry!)
+    let tier2_hashes: [u64; 11] = [
+        crate::api_hash!("NtQueryVirtualMemory"),
+        crate::api_hash!("NtClose"),
+        crate::api_hash!("NtProtectVirtualMemory"),
+        crate::api_hash!("NtAllocateVirtualMemory"),
+        crate::api_hash!("NtReadVirtualMemory"),
+        crate::api_hash!("NtWriteVirtualMemory"),
+        crate::api_hash!("NtCreateKey"),
+        crate::api_hash!("NtOpenKey"),
+        crate::api_hash!("NtOpenKeyEx"),
+        crate::api_hash!("NtSetValueKey"),
+        crate::api_hash!("NtDeleteValueKey"),
+    ];
+
+    let mut pairs = Vec::with_capacity(tier1_hashes.len() + tier2_hashes.len());
+    for idx in 0..num_names {
+        let n_ptr_off = names_off.saturating_add(idx * 4);
+        if n_ptr_off + 4 > disk.len() {
+            break;
+        }
+        let name_rva =
+            u32::from_le_bytes(disk[n_ptr_off..n_ptr_off + 4].try_into().unwrap()) as usize;
+        let Some(name_off) = rva_to_off(name_rva) else {
+            continue;
+        };
+        if name_off >= disk.len() {
+            continue;
+        }
+        let end = disk[name_off..].iter().position(|&b| b == 0).unwrap_or(0);
+        let sym_bytes = &disk[name_off..name_off + end];
+        let sym_hash = crate::api_resolver::hash_export_name(sym_bytes, salt);
+        let is_t1 = tier1_hashes.contains(&sym_hash);
+        if !is_t1 && !tier2_hashes.contains(&sym_hash) {
+            continue;
+        }
+        let ord_off = ords_off.saturating_add(idx * 2);
+        if ord_off + 2 > disk.len() {
+            continue;
+        }
+        let ord = u16::from_le_bytes(disk[ord_off..ord_off + 2].try_into().unwrap()) as usize;
+        let fn_rva_off = funcs_off.saturating_add(ord * 4);
+        if fn_rva_off + 4 > disk.len() {
+            continue;
+        }
+        let fn_rva =
+            u32::from_le_bytes(disk[fn_rva_off..fn_rva_off + 4].try_into().unwrap()) as usize;
+        let Some(fn_disk_off) = rva_to_off(fn_rva) else {
+            continue;
+        };
+        if fn_disk_off + NTDLL_STUB_LEN > disk.len() {
+            continue;
+        }
+        let mut stub = [0u8; NTDLL_STUB_LEN];
+        stub.copy_from_slice(&disk[fn_disk_off..fn_disk_off + NTDLL_STUB_LEN]);
+        let live_opt = unsafe {
+            crate::api_resolver::resolve_export_by_hash(crate::mod_hash!("ntdll.dll"), sym_hash)
+        };
+        if let Some(live_ptr) = live_opt {
+            pairs.push(NtdllStubRec {
+                live_addr: live_ptr as usize,
+                disk_stub: stub,
+                is_tier1_antidebug: is_t1,
+            });
+        }
+    }
+
+    if !pairs.is_empty() {
+        if let Ok(mut guard) = CACHED_NTDLL_STUBS.lock() {
+            *guard = Some(pairs.clone());
+        }
+    }
+    pairs
+}
+
+/// Returns `(tier1_antidebug_mismatches, total_mismatches)` across full 24-byte ntdll syscall stubs.
+#[cfg(windows)]
+#[kiwi_obf_macro::kiwi_obf]
+pub fn verify_ntdll_syscall_stubs_tiered() -> (u32, u32) {
+    let stubs = load_clean_ntdll_stubs();
+    if stubs.is_empty() {
+        return (0, 1);
+    }
+    let mut t1 = 0u32;
+    let mut total = 0u32;
+    for rec in &stubs {
+        let mem_stub =
+            unsafe { core::slice::from_raw_parts(rec.live_addr as *const u8, NTDLL_STUB_LEN) };
+        if mem_stub != rec.disk_stub {
+            total += 1;
+            if rec.is_tier1_antidebug {
+                t1 += 1;
+            }
+        }
+    }
+    (t1, total)
+}
+
+#[cfg(windows)]
+pub fn verify_ntdll_syscall_stubs() -> u32 {
+    verify_ntdll_syscall_stubs_tiered().1
+}
+
+#[cfg(not(windows))]
+pub fn verify_ntdll_syscall_stubs_tiered() -> (u32, u32) {
+    (0, 0)
 }
 
 #[cfg(not(windows))]
@@ -713,32 +1153,87 @@ pub fn verify_ntdll_syscall_stubs() -> u32 {
 }
 
 #[cfg(windows)]
+unsafe fn is_legit_system_target(target_addr: usize, sys_bases: &[*const u8]) -> bool {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
+    if target_addr == 0 {
+        return false;
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(target_addr as *const core::ffi::c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if sz == 0 || mbi.Type != MEM_IMAGE || mbi.AllocationBase.is_null() {
+        return false;
+    }
+    sys_bases.contains(&(mbi.AllocationBase as *const u8))
+}
+
+#[cfg(windows)]
+unsafe fn is_api_prologue_detoured(ptr: *const u8, sys_bases: &[*const u8]) -> bool {
+    let b0 = *ptr;
+    let b1 = *ptr.add(1);
+    let b2 = *ptr.add(2);
+    // INT3 / INT 3 / UD2 / movabs rax / movabs r10 / push rax + movabs rax
+    if b0 == 0xCC
+        || (b0 == 0xCD && b1 == 0x03)
+        || (b0 == 0x0F && b1 == 0x0B)
+        || b0 == 0xEB
+        || (b0 == 0x48 && b1 == 0xB8)
+        || (b0 == 0x49 && b1 == 0xBA)
+        || (b0 == 0x50 && b1 == 0x48 && b2 == 0xB8)
+    {
+        return true;
+    }
+    // Near JMP (`E9 rel32`): follow target — only flag if destination leaves trusted Windows DLLs
+    if b0 == 0xE9 {
+        let rel = i32::from_le_bytes([*ptr.add(1), *ptr.add(2), *ptr.add(3), *ptr.add(4)]) as isize;
+        let target = (ptr as usize).wrapping_add(5).wrapping_add_signed(rel);
+        return !is_legit_system_target(target, sys_bases);
+    }
+    // RIP-relative indirect JMP (`FF 25 disp32` or `48 FF 25 disp32`): Windows API stubs legitimately
+    // use this to forward from advapi32/kernel32 -> kernelbase/sechost. Follow the pointer and flag
+    // ONLY if the target leaves trusted Windows system modules!
+    if b0 == 0xFF && b1 == 0x25 {
+        let disp =
+            i32::from_le_bytes([*ptr.add(2), *ptr.add(3), *ptr.add(4), *ptr.add(5)]) as isize;
+        let slot = (ptr as usize).wrapping_add(6).wrapping_add_signed(disp) as *const usize;
+        let target = core::ptr::read_unaligned(slot);
+        return !is_legit_system_target(target, sys_bases);
+    }
+    if b0 == 0x48 && b1 == 0xFF && b2 == 0x25 {
+        let disp =
+            i32::from_le_bytes([*ptr.add(3), *ptr.add(4), *ptr.add(5), *ptr.add(6)]) as isize;
+        let slot = (ptr as usize).wrapping_add(7).wrapping_add_signed(disp) as *const usize;
+        let target = core::ptr::read_unaligned(slot);
+        return !is_legit_system_target(target, sys_bases);
+    }
+    false
+}
+
+/// Scans critical anti-debug and cryptographic signing prologues for inline detours.
+/// Resolves legitimate Windows RIP-relative forwarder thunks cleanly to eliminate false positives.
+#[cfg(windows)]
 unsafe fn scan_prologue_hooks() -> u32 {
-    let targets: [(u64, u64); 14] = [
+    let sys_bases = collect_trusted_sys_module_bases();
+    let targets: [(u64, u64); 10] = [
         (crate::mod_hash!("kernel32.dll"), crate::api_hash!("IsDebuggerPresent")),
         (crate::mod_hash!("kernel32.dll"), crate::api_hash!("CheckRemoteDebuggerPresent")),
-        (crate::mod_hash!("kernel32.dll"), crate::api_hash!("VirtualProtect")),
         (crate::mod_hash!("kernel32.dll"), crate::api_hash!("GetThreadContext")),
-        (crate::mod_hash!("kernel32.dll"), crate::api_hash!("CreateFileW")),
         (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtQueryInformationProcess")),
         (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtSetInformationThread")),
-        (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtClose")),
+        (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtGetContextThread")),
         (crate::mod_hash!("advapi32.dll"), crate::api_hash!("RegSetValueExW")),
         (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegSetValueExW")),
-        (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegCreateKeyExW")),
         (crate::mod_hash!("advapi32.dll"), crate::api_hash!("ChangeServiceConfigW")),
-        (crate::mod_hash!("powrprof.dll"), crate::api_hash!("PowerWriteACValueIndex")),
         (crate::mod_hash!("bcrypt.dll"), crate::api_hash!("BCryptSignHash")),
     ];
 
     let mut suspects = 0u32;
     for (mod_h, fn_h) in targets {
         if let Some(proc_fn) = crate::api_resolver::resolve_export_by_hash(mod_h, fn_h) {
-            let ptr = proc_fn as *const u8;
-            let b0 = *ptr;
-            let b1 = *ptr.add(1);
-            let is_hooked = b0 == 0xCC || b0 == 0xE9 || b0 == 0xEB || (b0 == 0x48 && b1 == 0xB8);
-            if is_hooked {
+            if is_api_prologue_detoured(proc_fn as *const u8, &sys_bases) {
                 suspects += 1;
             }
         }
@@ -749,6 +1244,12 @@ unsafe fn scan_prologue_hooks() -> u32 {
 #[cfg(windows)]
 pub fn scan_registry_api_hooks() -> u32 {
     unsafe {
+        let mut sys_bases = collect_trusted_sys_module_bases();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(pp) = crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("powrprof.dll")) {
+            sys_bases.push(pp);
+        }
+
         let targets: [(u64, u64); 8] = [
             (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegSetValueExW")),
             (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegCreateKeyExW")),
@@ -762,17 +1263,7 @@ pub fn scan_registry_api_hooks() -> u32 {
         let mut suspects = 0u32;
         for (mod_h, fn_h) in targets {
             if let Some(proc_fn) = crate::api_resolver::resolve_export_by_hash(mod_h, fn_h) {
-                let ptr = proc_fn as *const u8;
-                let b0 = *ptr;
-                let b1 = *ptr.add(1);
-                let b5 = *ptr.add(5);
-                let is_detour = b0 == 0xCC
-                    || b0 == 0xE9
-                    || b0 == 0xEB
-                    || (b0 == 0x48 && b1 == 0xB8)
-                    || (b0 == 0xFF && b1 == 0x25)
-                    || (b0 == 0x68 && b5 == 0xC3);
-                if is_detour {
+                if is_api_prologue_detoured(proc_fn as *const u8, &sys_bases) {
                     suspects += 1;
                 }
             }
@@ -796,6 +1287,37 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
         inline_hook_suspects: 0,
         ntdll_hook_suspects: 0,
         iat_hook_suspects: 0,
+        ntdll_antidebug_hook_suspects: 0,
+        pe_structural_blake3: [0u8; 32],
+        text_slack_tampered: false,
+        cfg_pointer_tampered: false,
+    })
+}
+
+fn decode_trailer_slice(tail: &[u8], expected_magic: &[u8; 8]) -> Option<SignedIntegrityTrailer> {
+    if tail.len() < TRAILER_WIRE_LEN || &tail[0..8] != expected_magic {
+        return None;
+    }
+    let mut expected_text_blake3 = [0u8; 32];
+    expected_text_blake3.copy_from_slice(&tail[8..40]);
+    let text_size = u32::from_le_bytes(tail[40..44].try_into().ok()?);
+
+    let mut expected_rdata_blake3 = [0u8; 32];
+    expected_rdata_blake3.copy_from_slice(&tail[44..76]);
+    let rdata_size = u32::from_le_bytes(tail[76..80].try_into().ok()?);
+    let build_flags = u32::from_le_bytes(tail[80..84].try_into().ok()?);
+
+    let mut ed25519_sig = [0u8; 64];
+    ed25519_sig.copy_from_slice(&tail[84..148]);
+
+    Some(SignedIntegrityTrailer {
+        magic: *expected_magic,
+        expected_text_blake3,
+        text_size,
+        expected_rdata_blake3,
+        rdata_size,
+        build_flags,
+        ed25519_sig,
     })
 }
 
@@ -810,31 +1332,7 @@ pub fn parse_embedded_trailer(data: &[u8]) -> Option<(SignedIntegrityTrailer, us
         if start + TRAILER_WIRE_LEN > data.len() {
             return None;
         }
-        let tail = &data[start..start + TRAILER_WIRE_LEN];
-        if tail[0..8] != magic[..] {
-            return None;
-        }
-        let mut expected_text_blake3 = [0u8; 32];
-        expected_text_blake3.copy_from_slice(&tail[8..40]);
-        let text_size = u32::from_le_bytes(tail[40..44].try_into().ok()?);
-
-        let mut expected_rdata_blake3 = [0u8; 32];
-        expected_rdata_blake3.copy_from_slice(&tail[44..76]);
-        let rdata_size = u32::from_le_bytes(tail[76..80].try_into().ok()?);
-        let build_flags = u32::from_le_bytes(tail[80..84].try_into().ok()?);
-
-        let mut ed25519_sig = [0u8; 64];
-        ed25519_sig.copy_from_slice(&tail[84..148]);
-
-        Some(SignedIntegrityTrailer {
-            magic: *magic,
-            expected_text_blake3,
-            text_size,
-            expected_rdata_blake3,
-            rdata_size,
-            build_flags,
-            ed25519_sig,
-        })
+        decode_trailer_slice(&data[start..start + TRAILER_WIRE_LEN], &magic)
     };
 
     if data.len() >= 0x100 && data[0] == b'M' && data[1] == b'Z' {
@@ -847,7 +1345,13 @@ pub fn parse_embedded_trailer(data: &[u8]) -> Option<(SignedIntegrityTrailer, us
                 let opt_magic =
                     u16::from_le_bytes(data[opt_off..opt_off + 2].try_into().unwrap_or([0; 2]));
                 let dd_off = opt_off + if opt_magic == 0x20B { 112 } else { 96 };
-                if dd_off + 5 * 8 <= data.len() {
+                let num_dd = if dd_off >= 4 && dd_off <= data.len() {
+                    u32::from_le_bytes(data[dd_off - 4..dd_off].try_into().unwrap_or([0; 4]))
+                        as usize
+                } else {
+                    0
+                };
+                if num_dd > 4 && dd_off + 5 * 8 <= data.len() {
                     let sec_file_off = u32::from_le_bytes(
                         data[dd_off + 4 * 8..dd_off + 4 * 8 + 4]
                             .try_into()
@@ -880,11 +1384,72 @@ pub fn parse_embedded_trailer(data: &[u8]) -> Option<(SignedIntegrityTrailer, us
     try_decode_at(eof_start).map(|tr| (tr, eof_start))
 }
 
+/// Fast seek-based trailer reader: reads only the 4 KB PE header + small trailer window
+/// instead of loading the entire 30+ MB executable into memory.
 #[kiwi_obf_macro::kiwi_obf]
 pub fn read_embedded_trailer() -> Option<SignedIntegrityTrailer> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let exe = std::env::current_exe().ok()?;
-    let data = std::fs::read(exe).ok()?;
-    parse_embedded_trailer(&data).map(|(tr, _)| tr)
+    let mut f = std::fs::File::open(exe).ok()?;
+    let file_len = f.metadata().ok()?.len() as usize;
+    if file_len < TRAILER_WIRE_LEN {
+        return None;
+    }
+
+    let magic = crate::obf_bytes!(crate::shield_gen::SHIELD_TRAILER_MAGIC);
+    let hdr_len = file_len.min(4096);
+    let mut hdr = vec![0u8; hdr_len];
+    f.read_exact(&mut hdr).ok()?;
+
+    // Check pre-Authenticode offset first if PE has a SecurityDirectory
+    if hdr.len() >= 0x100 && hdr[0] == b'M' && hdr[1] == b'Z' {
+        let e_lfanew = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
+        if e_lfanew.saturating_add(24 + 120) <= hdr.len()
+            && &hdr[e_lfanew..e_lfanew + 4] == b"PE\0\0"
+        {
+            let opt_off = e_lfanew + 24;
+            let opt_magic = u16::from_le_bytes(hdr[opt_off..opt_off + 2].try_into().ok()?);
+            let dd_off = opt_off + if opt_magic == 0x20B { 112 } else { 96 };
+            let num_dd = if dd_off >= 4 && dd_off <= hdr.len() {
+                u32::from_le_bytes(hdr[dd_off - 4..dd_off].try_into().unwrap_or([0; 4])) as usize
+            } else {
+                0
+            };
+            if num_dd > 4 && dd_off + 5 * 8 <= hdr.len() {
+                let sec_file_off =
+                    u32::from_le_bytes(hdr[dd_off + 32..dd_off + 36].try_into().ok()?) as usize;
+                let sec_size =
+                    u32::from_le_bytes(hdr[dd_off + 36..dd_off + 40].try_into().ok()?) as usize;
+                if sec_file_off >= TRAILER_WIRE_LEN && sec_size > 0 && sec_file_off <= file_len {
+                    let win_start = sec_file_off.saturating_sub(TRAILER_WIRE_LEN + 8);
+                    let win_len = sec_file_off - win_start;
+                    let mut win = vec![0u8; win_len];
+                    if f.seek(SeekFrom::Start(win_start as u64)).is_ok()
+                        && f.read_exact(&mut win).is_ok()
+                    {
+                        for pad in 0..=8usize {
+                            if win_len >= TRAILER_WIRE_LEN + pad {
+                                let rel = win_len - pad - TRAILER_WIRE_LEN;
+                                if let Some(tr) =
+                                    decode_trailer_slice(&win[rel..rel + TRAILER_WIRE_LEN], &magic)
+                                {
+                                    return Some(tr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: unsigned EOF trailer
+    let mut eof_buf = [0u8; TRAILER_WIRE_LEN];
+    f.seek(SeekFrom::Start((file_len - TRAILER_WIRE_LEN) as u64))
+        .ok()?;
+    f.read_exact(&mut eof_buf).ok()?;
+    decode_trailer_slice(&eof_buf, &magic)
 }
 
 #[cfg(all(test, windows))]
@@ -892,7 +1457,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalized_live_and_disk_text_and_rdata_hashes_match_bit_for_bit() {
+    fn normalized_live_and_disk_text_rdata_and_structural_hashes_match_bit_for_bit() {
         let exe_path = std::env::current_exe().expect("current_exe");
         let disk_bytes = std::fs::read(&exe_path).expect("read current_exe");
         let disk = hash_pe_sections_from_bytes(&disk_bytes).expect("disk PE hashes");
@@ -902,6 +1467,11 @@ mod tests {
         assert_eq!(live.text_blake3, disk.text_blake3);
         assert_eq!(live.rdata_size, disk.rdata_size);
         assert_eq!(live.rdata_blake3, disk.rdata_blake3);
+        assert_eq!(live.pe_structural_blake3, disk.pe_structural_blake3);
+        assert!(!disk.has_rwx_section);
+        assert!(!live.text_slack_tampered);
+        assert!(!live.cfg_pointer_tampered);
+        assert_eq!(live.ntdll_antidebug_hook_suspects, 0);
     }
 
     #[test]

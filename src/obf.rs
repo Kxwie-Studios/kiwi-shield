@@ -45,15 +45,15 @@ pub fn inline_decrypt_fixed<const N: usize>(
     seed_rot: u32,
     rot: u32,
 ) -> Zeroizing<[u8; N]> {
-    let sa = unsafe { core::ptr::read_volatile(&seed_a) };
-    let sb = unsafe { core::ptr::read_volatile(&seed_b) };
-    let sc = unsafe { core::ptr::read_volatile(&seed_c) };
+    let sa = core::hint::black_box(seed_a);
+    let sb = core::hint::black_box(seed_b);
+    let sc = core::hint::black_box(seed_c);
     let mut state = core::hint::black_box((sa.wrapping_add(sb)).rotate_right(seed_rot) ^ sc);
     let mut prev = ((state >> 8) & 0xFF) as u8;
     let mut out = Zeroizing::new([0u8; N]);
     let mut i = 0;
     while i < N {
-        let c = unsafe { core::ptr::read_volatile(&cipher[i]) };
+        let c = core::hint::black_box(cipher[i]);
         let (next_state, k) = mix_step(state, i, prev);
         state = core::hint::black_box(next_state);
         out[i] = (c ^ prev.rotate_left(3)).wrapping_sub(k).rotate_right(rot);
@@ -80,13 +80,28 @@ pub const fn location_hash(s: &[u8]) -> u64 {
     h
 }
 
+/// Mixes source location with content length & content digest so two `obf_str!` / `obf_bytes!`
+/// expansions on the same line or inside the same macro never share a keystream.
+pub const fn site_and_content_hash(loc: &[u8], content: &[u8]) -> u64 {
+    let mut h = location_hash(loc) ^ ((content.len() as u64).wrapping_mul(OBF_WEYL));
+    let mut i = 0;
+    while i < content.len() {
+        h ^= (content[i] as u64).wrapping_add((i as u64).wrapping_mul(0x9E37_79B9));
+        h = h.wrapping_mul(OBF_LOC_PRIME).rotate_left(7);
+        i += 1;
+    }
+    h ^ (h >> 29)
+}
+
 #[macro_export]
 macro_rules! obf_str {
     ($lit:literal) => {{
         const RAW: &[u8] = $lit.as_bytes();
         const LEN: usize = RAW.len();
-        const LOC_HASH: u64 =
-            $crate::obf::location_hash(concat!(file!(), ":", line!(), ":", column!()).as_bytes());
+        const LOC_HASH: u64 = $crate::obf::site_and_content_hash(
+            concat!(file!(), ":", line!(), ":", column!()).as_bytes(),
+            RAW,
+        );
         const SEED: u64 = LOC_HASH
             ^ $crate::shield_gen::SHIELD_BUILD_SALT
             ^ $crate::shield_gen::OBF_STR_DOMAIN;
@@ -107,8 +122,10 @@ macro_rules! obf_bytes {
     ($arr:expr) => {{
         const RAW: &[u8] = &$arr;
         const LEN: usize = RAW.len();
-        const LOC_HASH: u64 =
-            $crate::obf::location_hash(concat!(file!(), ":", line!(), ":", column!()).as_bytes());
+        const LOC_HASH: u64 = $crate::obf::site_and_content_hash(
+            concat!(file!(), ":", line!(), ":", column!()).as_bytes(),
+            RAW,
+        );
         const SEED: u64 = LOC_HASH
             ^ $crate::shield_gen::SHIELD_BUILD_SALT
             ^ $crate::shield_gen::OBF_BYTES_DOMAIN;
@@ -144,5 +161,11 @@ mod tests {
 
         let key = crate::obf_bytes!([1u8, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(&*key, &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // Distinct content on same site hash yields distinct seeds
+        assert_ne!(
+            site_and_content_hash(b"same:1:1", b"alpha"),
+            site_and_content_hash(b"same:1:1", b"bravo")
+        );
     }
 }

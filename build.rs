@@ -14,14 +14,35 @@ struct BuildRng {
 }
 
 impl BuildRng {
-    fn from_material(secret: Option<&str>, seed: u64) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(b"kiwi-shield-build-rng-v1.1");
+    fn from_material(secret: Option<&str>, explicit_seed: Option<u64>) -> Self {
+        let mut h = blake3::Hasher::new_derive_key("kiwi-shield-build-rng-v2");
         if let Some(s) = secret {
+            h.update(b"S:");
             h.update(&(s.len() as u64).to_le_bytes());
             h.update(s.as_bytes());
         }
-        h.update(&seed.to_le_bytes());
+        if let Some(seed) = explicit_seed {
+            h.update(b"D:");
+            h.update(&seed.to_le_bytes());
+        }
+        if secret.is_none() && explicit_seed.is_none() {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0x8812_9934_AABB_CCDD_1122_3344_5566_7788);
+            h.update(&nanos.to_le_bytes());
+            h.update(&std::process::id().to_le_bytes());
+            if let Ok(out_dir) = env::var("OUT_DIR") {
+                h.update(out_dir.as_bytes());
+            }
+            for round in 0u64..4 {
+                let mut rs = RandomState::new().build_hasher();
+                let stack_var = round.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                rs.write_u64(stack_var);
+                rs.write_usize(&stack_var as *const u64 as usize);
+                h.update(&rs.finish().to_le_bytes());
+            }
+        }
         Self {
             key: *h.finalize().as_bytes(),
             counter: 0,
@@ -99,30 +120,21 @@ fn derive_section_name(secret: &str) -> [u8; 8] {
     ]
 }
 
-fn derive_seed(secret: Option<&str>) -> u64 {
-    if let Ok(raw) = env::var("KIWI_SHIELD_BUILD_SEED") {
-        let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-        if let Ok(v) = u64::from_str_radix(trimmed, 16) {
-            return v;
-        }
+fn parse_explicit_seed() -> Option<u64> {
+    let raw = env::var("KIWI_SHIELD_BUILD_SEED").ok()?;
+    let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    if trimmed.is_empty() {
+        return None;
     }
-    if let Some(s) = secret {
-        let h = blake3::hash(s.as_bytes());
-        return u64::from_le_bytes(h.as_bytes()[0..8].try_into().unwrap());
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x8812_9934_AABB_CCDD);
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(nanos);
-    h.write_u32(std::process::id());
-    h.finish() ^ nanos.rotate_left(23)
+    Some(u64::from_str_radix(trimmed, 16).unwrap_or_else(|_| {
+        panic!("KIWI_SHIELD_BUILD_SEED must be a valid hexadecimal u64 (got '{raw}')")
+    }))
 }
 
 fn main() {
     println!("cargo:rerun-if-env-changed=KIWI_SHIELD_BUILD_SECRET");
     println!("cargo:rerun-if-env-changed=KIWI_SHIELD_BUILD_SEED");
+    println!("cargo:rerun-if-env-changed=KIWI_SHIELD_REQUIRE_SECRET");
     println!("cargo:rerun-if-env-changed=KIWI_VM_ATTEST_SECRET_HEX");
     println!("cargo:rerun-if-env-changed=KIWI_ALLOW_DEV_ATTEST_SECRET");
     println!("cargo:rerun-if-env-changed=KIWI_TRAILER_MAGIC");
@@ -131,11 +143,32 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CI");
     println!("cargo:rerun-if-changed=build.rs");
 
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+    let is_ci = env::var("CI")
+        .map(|v| !v.is_empty() && v != "0" && v != "false")
+        .unwrap_or(false);
+    let require_shield_secret = env::var("KIWI_SHIELD_REQUIRE_SECRET").as_deref() == Ok("1");
+
     let secret = env::var("KIWI_SHIELD_BUILD_SECRET")
         .ok()
-        .filter(|s| !s.is_empty());
-    let seed = derive_seed(secret.as_deref());
-    let mut rng = BuildRng::from_material(secret.as_deref(), seed);
+        .filter(|s| !s.trim().is_empty());
+
+    if require_shield_secret {
+        match secret.as_deref() {
+            Some(s) if s.len() >= 16 => {}
+            _ => panic!(
+                "KIWI_SHIELD_REQUIRE_SECRET=1 requires KIWI_SHIELD_BUILD_SECRET (>= 16 chars)"
+            ),
+        }
+    } else if is_release && secret.is_none() {
+        println!(
+            "cargo:warning=KIWI_SHIELD_BUILD_SECRET is unset in release build; \
+             using default PE markers (.kwsec/KWSIGV1!/KWSVLT1!)"
+        );
+    }
+
+    let explicit_seed = parse_explicit_seed();
+    let mut rng = BuildRng::from_material(secret.as_deref(), explicit_seed);
 
     let build_salt = rng.next_odd_u64();
     let cff_salt = rng.next_odd_u64();
@@ -195,16 +228,18 @@ fn main() {
             .unwrap_or(*b".kwsec\0\0")
     });
 
-    let is_release = env::var("PROFILE").as_deref() == Ok("release");
-    let is_ci = env::var("CI")
-        .map(|v| !v.is_empty() && v != "0" && v != "false")
-        .unwrap_or(false);
     let allow_dev_secret = env::var("KIWI_ALLOW_DEV_ATTEST_SECRET").as_deref() == Ok("1");
 
     let attest_raw = match env::var("KIWI_VM_ATTEST_SECRET_HEX") {
-        Ok(raw) => parse_hex_32(&raw).unwrap_or_else(|| {
-            panic!("KIWI_VM_ATTEST_SECRET_HEX must be exactly 64 hex characters (32 bytes)")
-        }),
+        Ok(raw) => {
+            let parsed = parse_hex_32(&raw).unwrap_or_else(|| {
+                panic!("KIWI_VM_ATTEST_SECRET_HEX must be exactly 64 hex characters (32 bytes)")
+            });
+            if is_release && parsed == [0u8; 32] {
+                panic!("KIWI_VM_ATTEST_SECRET_HEX must not be all-zero in release builds");
+            }
+            parsed
+        }
         Err(_) => {
             if is_release && (is_ci || !allow_dev_secret) {
                 panic!(
@@ -216,16 +251,37 @@ fn main() {
         }
     };
 
+    // Split attest key across 3 non-adjacent, per-byte affine+XOR shares
     let attest_rot = rng.next_range(1, 7);
     let attest_step = rng.next_u8() | 1;
+    let attest_affine = (rng.next_u8() | 1).max(3);
     let mut pad_a = [0u8; 32];
     let mut pad_b = [0u8; 32];
+    let mut pad_c = [0u8; 32];
     let mut masked = [0u8; 32];
+    let mut perm = [0usize; 32];
+    for (i, slot) in perm.iter_mut().enumerate() {
+        *slot = i;
+    }
+    // Fisher-Yates shuffle of share storage order so shares are scattered
+    for i in (1..32).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        perm.swap(i, j);
+    }
     for i in 0..32 {
-        pad_a[i] = rng.next_u8();
-        pad_b[i] = rng.next_u8();
-        let step = (i as u8).wrapping_mul(attest_step);
-        masked[i] = attest_raw[i].rotate_left(attest_rot).wrapping_add(step) ^ pad_a[i] ^ pad_b[i];
+        let p = perm[i];
+        pad_a[p] = rng.next_u8();
+        pad_b[p] = rng.next_u8();
+        pad_c[p] = rng.next_u8();
+        let step = (i as u8)
+            .wrapping_mul(attest_step)
+            .wrapping_add(attest_affine);
+        masked[p] = attest_raw[i]
+            .rotate_left(attest_rot)
+            .wrapping_add(step)
+            ^ pad_a[p]
+            ^ pad_b[p]
+            ^ pad_c[p];
     }
 
     let out = format!(
@@ -266,18 +322,22 @@ fn main() {
          pub const SHIELD_TRAILER_MAGIC: [u8; 8] = {trailer_magic:?};\n\
          pub const SHIELD_VAULT_MAGIC: [u8; 8] = {vault_magic:?};\n\
          pub const SHIELD_VAULT_SECTION: [u8; 8] = {vault_section:?};\n\
+         const ATTEST_KEY_SHARE_0: [u8; 32] = {pad_a:?};\n\
+         const ATTEST_KEY_PERM: [usize; 32] = {perm:?};\n\
          const ATTEST_KEY_MASKED: [u8; 32] = {masked:?};\n\
-         const ATTEST_KEY_PAD_A: [u8; 32] = {pad_a:?};\n\
-         const ATTEST_KEY_PAD_B: [u8; 32] = {pad_b:?};\n\
+         const ATTEST_KEY_SHARE_1: [u8; 32] = {pad_b:?};\n\
+         const ATTEST_KEY_SHARE_2: [u8; 32] = {pad_c:?};\n\
          #[inline(always)]\n\
          pub fn unmask_vm_attest_key() -> zeroize::Zeroizing<[u8; 32]> {{\n\
              let mut out = zeroize::Zeroizing::new([0u8; 32]);\n\
              for i in 0..32 {{\n\
-                 let m = unsafe {{ core::ptr::read_volatile(&ATTEST_KEY_MASKED[i]) }};\n\
-                 let a = unsafe {{ core::ptr::read_volatile(&ATTEST_KEY_PAD_A[i]) }};\n\
-                 let b = unsafe {{ core::ptr::read_volatile(&ATTEST_KEY_PAD_B[i]) }};\n\
-                 let step = (i as u8).wrapping_mul(0x{attest_step:02X});\n\
-                 out[i] = (m ^ a ^ b).wrapping_sub(step).rotate_right({attest_rot});\n\
+                 let p = core::hint::black_box(ATTEST_KEY_PERM[i]);\n\
+                 let m = core::hint::black_box(ATTEST_KEY_MASKED[p]);\n\
+                 let a = core::hint::black_box(ATTEST_KEY_SHARE_0[p]);\n\
+                 let b = core::hint::black_box(ATTEST_KEY_SHARE_1[p]);\n\
+                 let c = core::hint::black_box(ATTEST_KEY_SHARE_2[p]);\n\
+                 let step = (i as u8).wrapping_mul(0x{attest_step:02X}).wrapping_add(0x{attest_affine:02X});\n\
+                 out[i] = (m ^ a ^ b ^ c).wrapping_sub(step).rotate_right({attest_rot});\n\
              }}\n\
              out\n\
          }}\n"

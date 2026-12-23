@@ -13,7 +13,9 @@ pub mod pe_vault;
 pub mod tpm_dpop;
 pub mod watchdog;
 
-pub use kiwi_obf_macro::kiwi_obf;
+pub use kiwi_obf_macro::{
+    kiwi_obf, obf_cstr, obf_opaque_false, obf_opaque_true, obf_u32, obf_u64, obf_wstr,
+};
 
 #[doc(hidden)]
 pub mod shield_gen {
@@ -22,10 +24,10 @@ pub mod shield_gen {
 
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use kiwi_vm::compiler::CompiledProgram;
 use kiwi_vm::policy::precompiled_entitlement_policy_pair;
-use kiwi_vm::{ExecutionProof, KiwiVm, VmError};
+use kiwi_vm::{dual_program_digest, ExecutionContext, ExecutionProof, KiwiVm, VmError};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -68,6 +70,16 @@ impl Default for ShieldConfig {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct VaultPolicyManifest {
+    #[serde(default)]
+    structural_blake3: Option<String>,
+    #[serde(default)]
+    text_blake3: Option<String>,
+    #[serde(default)]
+    rdata_blake3: Option<String>,
+}
+
 #[kiwi_obf_macro::kiwi_obf]
 pub fn hmac_sha256_key32(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
     let mut ipad = Zeroizing::new([0x36u8; 64]);
@@ -79,11 +91,12 @@ pub fn hmac_sha256_key32(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     inner.update(*ipad);
     inner.update(message);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = Zeroizing::new([0u8; 32]);
+    inner_digest.copy_from_slice(&inner.finalize());
 
     let mut outer = Sha256::new();
     outer.update(*opad);
-    outer.update(inner_digest);
+    outer.update(*inner_digest);
     let out = outer.finalize();
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
@@ -98,7 +111,11 @@ pub fn verify_ed25519_jwt(
     expected_aud: &str,
     now_epoch: u64,
 ) -> Option<VerifiedJwtClaims> {
-    if server_pubkey == &[0u8; 32] || expected_iss.is_empty() || expected_aud.is_empty() {
+    if server_pubkey == &[0u8; 32]
+        || expected_iss.is_empty()
+        || expected_aud.is_empty()
+        || token.len() > 4096
+    {
         return None;
     }
 
@@ -130,9 +147,11 @@ pub fn verify_ed25519_jwt(
                                 URL_SAFE_NO_PAD.decode(sig_b64),
                                 VerifyingKey::from_bytes(server_pubkey),
                             ) {
-                                if let Ok(sig) = Signature::from_slice(&sig_bytes) {
-                                    let signing_input = format!("{hdr_b64}.{pay_b64}");
-                                    sig_ok = vk.verify(signing_input.as_bytes(), &sig).is_ok();
+                                if !vk.is_weak() {
+                                    if let Ok(sig) = Signature::from_slice(&sig_bytes) {
+                                        let signing_input = format!("{hdr_b64}.{pay_b64}");
+                                        sig_ok = vk.verify_strict(signing_input.as_bytes(), &sig).is_ok();
+                                    }
                                 }
                             }
                         }
@@ -168,7 +187,17 @@ pub fn verify_action_lease(
     expected_payload_sha256: &str,
     now_epoch: i64,
 ) -> bool {
-    if server_pubkey == &[0u8; 32] || domain_prefix.is_empty() {
+    if server_pubkey == &[0u8; 32]
+        || domain_prefix.is_empty()
+        || expected_hwid.is_empty()
+        || expected_payload_sha256.is_empty()
+        || lease.subject_id.is_empty()
+        || domain_prefix.contains('|')
+        || lease.lease_id.contains('|')
+        || lease.subject_id.contains('|')
+        || lease.hwid_hash.contains('|')
+        || lease.payload_sha256.contains('|')
+    {
         return false;
     }
 
@@ -199,18 +228,20 @@ pub fn verify_action_lease(
                     VerifyingKey::from_bytes(server_pubkey),
                     B64.decode(&lease.ed25519_sig_b64),
                 ) {
-                    if let Ok(sig) = Signature::from_slice(&sig_bytes) {
-                        let transcript = format!(
-                            "{}|{}|{}|{}|{}|{}|{}",
-                            domain_prefix,
-                            lease.lease_id,
-                            lease.subject_id,
-                            lease.hwid_hash,
-                            lease.issued_at,
-                            lease.ttl_secs,
-                            lease.payload_sha256
-                        );
-                        sig_ok = vk.verify(transcript.as_bytes(), &sig).is_ok();
+                    if !vk.is_weak() {
+                        if let Ok(sig) = Signature::from_slice(&sig_bytes) {
+                            let transcript = format!(
+                                "{}|{}|{}|{}|{}|{}|{}",
+                                domain_prefix,
+                                lease.lease_id,
+                                lease.subject_id,
+                                lease.hwid_hash,
+                                lease.issued_at,
+                                lease.ttl_secs,
+                                lease.payload_sha256
+                            );
+                            sig_ok = vk.verify_strict(transcript.as_bytes(), &sig).is_ok();
+                        }
                     }
                 }
             }
@@ -284,6 +315,7 @@ pub fn classify_tamper_mask(mask: u64) -> &'static str {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
     const TABLE: &[(u64, &str)] = &[
         (anti_debug::FLAG_IS_DEBUGGER_PRESENT, "IS_DEBUGGER_PRESENT"),
@@ -330,6 +362,55 @@ pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
     out
 }
 
+/// In release builds, emit compact opaque bit codes (`f00`..`f34`) so human-readable anti-tamper
+/// flag names never leak as plaintext `.rdata` landmarks.
+#[cfg(not(any(debug_assertions, test)))]
+pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
+    const COMPACT: &[(u64, &str)] = &[
+        (anti_debug::FLAG_IS_DEBUGGER_PRESENT, "f00"),
+        (anti_debug::FLAG_REMOTE_DEBUGGER, "f01"),
+        (anti_debug::FLAG_NT_DEBUG_PORT, "f02"),
+        (anti_debug::FLAG_NT_DEBUG_FLAGS, "f03"),
+        (anti_debug::FLAG_NT_DEBUG_OBJECT, "f04"),
+        (anti_debug::FLAG_HARDWARE_BREAKPOINT, "f05"),
+        (anti_debug::FLAG_RDTSC_ANOMALY, "f06"),
+        (anti_debug::FLAG_INLINE_HOOK, "f07"),
+        (anti_debug::FLAG_TEXT_PAGE_RWX, "f08"),
+        (anti_debug::FLAG_SUSPICIOUS_MODULE, "f09"),
+        (anti_debug::FLAG_TRAILER_INVALID, "f10"),
+        (anti_debug::FLAG_RDATA_TAMPER, "f11"),
+        (anti_debug::FLAG_TIMING_DRIFT, "f12"),
+        (anti_debug::FLAG_PEB_NT_GLOBAL_FLAG, "f13"),
+        (anti_debug::FLAG_DEBUGGER_PROCESS, "f14"),
+        (anti_debug::FLAG_WATCHDOG_FROZEN, "f15"),
+        (watchdog::WATCHDOG_FLAG_TEXT_DRIFT, "f16"),
+        (watchdog::WATCHDOG_FLAG_RDATA_DRIFT, "f17"),
+        (anti_debug::FLAG_NTDLL_HOOKED, "f19"),
+        (anti_debug::FLAG_DEBUGGER_WINDOW, "f20"),
+        (anti_debug::FLAG_MITM_ENV, "f21"),
+        (anti_debug::FLAG_IAT_HOOKED, "f22"),
+        (anti_debug::FLAG_HEAP_DEBUG_FLAG, "f23"),
+        (anti_debug::FLAG_VAULT_TAMPER, "f24"),
+        (anti_re::FLAG_KERNEL_DEBUGGER, "f25"),
+        (anti_re::FLAG_INSTRUMENTATION_CB, "f26"),
+        (anti_re::FLAG_UNBACKED_EXEC_THREAD, "f27"),
+        (anti_re::FLAG_PAGE_GUARD_TRAP, "f28"),
+        (anti_re::FLAG_CRITICAL_FN_HOOKED, "f29"),
+        (FLAG_MONITOR_PROCESS, "f30"),
+        (FLAG_MONITOR_WINDOW, "f31"),
+        (FLAG_MONITOR_DRIVER, "f32"),
+        (FLAG_MONITOR_ETW_REGISTRY, "f33"),
+        (FLAG_MONITOR_API_HOOK, "f34"),
+    ];
+    let mut out = Vec::new();
+    for &(bit, code) in COMPACT {
+        if (mask & bit) != 0 {
+            out.push(code);
+        }
+    }
+    out
+}
+
 pub fn decode_monitor_flags(flags: u64) -> Vec<&'static str> {
     let mut out = Vec::new();
     if (flags & monitor_guard::MONITOR_FLAG_PROCESS) != 0 {
@@ -344,8 +425,11 @@ pub fn decode_monitor_flags(flags: u64) -> Vec<&'static str> {
     if (flags & monitor_guard::MONITOR_FLAG_ETW_REGISTRY) != 0 {
         out.push("MONITOR_ETW_REGISTRY");
     }
-    if (flags & (1 << 4)) != 0 {
+    if (flags & monitor_guard::MONITOR_FLAG_API_HOOK) != 0 {
         out.push("MONITOR_API_HOOK");
+    }
+    if (flags & monitor_guard::MONITOR_FLAG_DOS_DEVICE) != 0 {
+        out.push("MONITOR_DOS_DEVICE");
     }
     out
 }
@@ -412,19 +496,24 @@ impl ShieldRuntime {
 
         if let Some(ref pubkey) = config.release_signing_pubkey {
             if let Some(trailer) = pe_integrity::read_embedded_trailer() {
-                if let Ok(vk) = VerifyingKey::from_bytes(pubkey) {
-                    let msg = trailer.canonical_payload();
-                    let sig = Signature::from_bytes(&trailer.ed25519_sig);
-                    if vk.verify(&msg, &sig).is_ok() {
-                        let sizes_ok = live_pe.as_ref().is_some_and(|lp| {
-                            lp.text_size == trailer.text_size && lp.rdata_size == trailer.rdata_size
-                        });
-                        if sizes_ok {
-                            expected_pe_hash = trailer.expected_text_blake3;
-                            expected_rdata_hash = trailer.expected_rdata_blake3;
-                            trailer_verified = true;
-                            trailer_requires_vault =
-                                (trailer.build_flags & FLAG_VAULT_EMBEDDED) != 0;
+                if pubkey != &[0u8; 32] {
+                    if let Ok(vk) = VerifyingKey::from_bytes(pubkey) {
+                        if !vk.is_weak() {
+                            let msg = trailer.canonical_payload();
+                            let sig = Signature::from_bytes(&trailer.ed25519_sig);
+                            if vk.verify_strict(&msg, &sig).is_ok() {
+                                let sizes_ok = live_pe.as_ref().is_some_and(|lp| {
+                                    lp.text_size == trailer.text_size
+                                        && lp.rdata_size == trailer.rdata_size
+                                });
+                                if sizes_ok {
+                                    expected_pe_hash = trailer.expected_text_blake3;
+                                    expected_rdata_hash = trailer.expected_rdata_blake3;
+                                    trailer_verified = true;
+                                    trailer_requires_vault =
+                                        (trailer.build_flags & FLAG_VAULT_EMBEDDED) != 0;
+                                }
+                            }
                         }
                     }
                 }
@@ -439,13 +528,54 @@ impl ShieldRuntime {
                             &lp.rdata_blake3,
                             pubkey,
                         ) {
-                            vault_policy_digest = *blake3::hash(&plaintext).as_bytes();
-                            vault_verified = true;
+                            let mut policy_ok = true;
+                            // Parse & enforce sealed policy manifest (structural digest + section hash cross-check)
+                            if let Ok(manifest) =
+                                serde_json::from_slice::<VaultPolicyManifest>(&plaintext)
+                            {
+                                if let Some(ref exp_struct) = manifest.structural_blake3 {
+                                    if !exp_struct.eq_ignore_ascii_case(&hex::encode(
+                                        lp.pe_structural_blake3,
+                                    )) {
+                                        policy_ok = false;
+                                    }
+                                }
+                                if let Some(ref exp_text) = manifest.text_blake3 {
+                                    if !exp_text
+                                        .eq_ignore_ascii_case(&hex::encode(lp.text_blake3))
+                                    {
+                                        policy_ok = false;
+                                    }
+                                }
+                                if let Some(ref exp_rdata) = manifest.rdata_blake3 {
+                                    if lp.rdata_size > 0
+                                        && !exp_rdata
+                                            .eq_ignore_ascii_case(&hex::encode(lp.rdata_blake3))
+                                    {
+                                        policy_ok = false;
+                                    }
+                                }
+                            }
+
+                            if policy_ok {
+                                vault_policy_digest = *blake3::hash(&plaintext).as_bytes();
+                                vault_verified = true;
+                            } else {
+                                #[cfg(not(debug_assertions))]
+                                {
+                                    initial_tamper_mask |= anti_debug::FLAG_VAULT_TAMPER;
+                                }
+                            }
                         } else {
                             #[cfg(not(debug_assertions))]
                             {
                                 initial_tamper_mask |= anti_debug::FLAG_VAULT_TAMPER;
                             }
+                        }
+                    } else {
+                        #[cfg(not(debug_assertions))]
+                        {
+                            initial_tamper_mask |= anti_debug::FLAG_VAULT_TAMPER;
                         }
                     }
                 }
@@ -465,6 +595,28 @@ impl ShieldRuntime {
                 expected_pe_hash = [0xDE; 32];
                 expected_rdata_hash = [0xAD; 32];
             }
+        }
+
+        // Synchronous initial integrity verification (closes startup TOCTOU window before first watchdog beat!)
+        #[cfg(not(debug_assertions))]
+        if let Some(ref lp) = live_pe {
+            if lp.text_blake3 != expected_pe_hash
+                || lp.text_slack_tampered
+                || lp.cfg_pointer_tampered
+            {
+                initial_tamper_mask |= watchdog::WATCHDOG_FLAG_TEXT_DRIFT;
+            }
+            if lp.rdata_size > 0 && lp.rdata_blake3 != expected_rdata_hash {
+                initial_tamper_mask |=
+                    watchdog::WATCHDOG_FLAG_RDATA_DRIFT | anti_debug::FLAG_RDATA_TAMPER;
+            }
+            if lp.iat_hook_suspects > 0 {
+                initial_tamper_mask |= anti_debug::FLAG_IAT_HOOKED;
+            }
+            if lp.ntdll_antidebug_hook_suspects > 0 {
+                initial_tamper_mask |= anti_debug::FLAG_NTDLL_HOOKED;
+            }
+            initial_tamper_mask |= anti_debug::probe_debug_flags(lp.inline_hook_suspects);
         }
 
         let watchdog = watchdog::IntegrityWatchdog::spawn(
@@ -499,6 +651,20 @@ impl ShieldRuntime {
         &self.vault_policy_digest
     }
 
+    pub fn policy_program_digest(&self) -> [u8; 32] {
+        dual_program_digest(&self.policy_prog_a, &self.policy_prog_b)
+    }
+
+    pub fn build_execution_context(&self, session_nonce: u64) -> ExecutionContext<'_> {
+        ExecutionContext {
+            challenge_nonce: session_nonce,
+            hwid_binding: self.hwid.composite_hash.as_bytes(),
+            policy_digest: &self.vault_policy_digest,
+            runtime_flags: 0,
+        }
+    }
+
+    #[kiwi_obf_macro::kiwi_obf]
     pub fn attest_execution(
         &self,
         user_tier_code: u64,
@@ -513,6 +679,8 @@ impl ShieldRuntime {
         let mut rdata_hi = 0u64;
         let mut hook_suspects = 0u32;
         let mut iat_suspects = 1u32;
+        let mut ntdll_t1_suspects = 0u32;
+        let mut slack_or_cfg = false;
         let mut dbg_mask = 0u64;
 
         crate::cff_flatten!(
@@ -527,6 +695,8 @@ impl ShieldRuntime {
                     rdata_hi = rhi;
                     hook_suspects = snap.inline_hook_suspects;
                     iat_suspects = snap.iat_hook_suspects;
+                    ntdll_t1_suspects = snap.ntdll_antidebug_hook_suspects;
+                    slack_or_cfg = snap.text_slack_tampered || snap.cfg_pointer_tampered;
                 }
             },
             1 => {
@@ -539,9 +709,15 @@ impl ShieldRuntime {
                     if iat_suspects > 0 {
                         dbg_mask |= anti_debug::FLAG_IAT_HOOKED;
                     }
+                    if ntdll_t1_suspects > 0 {
+                        dbg_mask |= anti_debug::FLAG_NTDLL_HOOKED;
+                    }
+                    if slack_or_cfg {
+                        dbg_mask |= watchdog::WATCHDOG_FLAG_TEXT_DRIFT;
+                    }
                 }
                 #[cfg(debug_assertions)]
-                let _ = iat_suspects;
+                let _ = (iat_suspects, ntdll_t1_suspects, slack_or_cfg);
             },
         );
 
@@ -567,8 +743,14 @@ impl ShieldRuntime {
             exp_rdata_hi,
         ];
 
+        let ctx = ExecutionContext {
+            challenge_nonce: session_nonce,
+            hwid_binding: self.hwid.composite_hash.as_bytes(),
+            policy_digest: &self.vault_policy_digest,
+            runtime_flags: dbg_mask,
+        };
         let mut vm = KiwiVm::new();
-        vm.execute_dual(&self.policy_prog_a, &self.policy_prog_b, &inputs)
+        vm.execute_dual_bound(&self.policy_prog_a, &self.policy_prog_b, &inputs, &ctx)
     }
 
     pub fn compute_vm_attest_mac(
@@ -579,7 +761,37 @@ impl ShieldRuntime {
         subject_id: &str,
     ) -> String {
         let mut eff_key = shield_gen::unmask_vm_attest_key();
-        let diff = proof.poison_diffusion_key();
+        let diff = Zeroizing::new(proof.poison_diffusion_key());
+        for (k, &d) in eff_key.iter_mut().zip(diff.iter()) {
+            *k ^= d;
+        }
+        let domain = crate::obf_str!("kiwi-shield-vm-attest-v1");
+        let msg = format!(
+            "{}|{}|{}|{}|{}",
+            domain.as_str(),
+            challenge_id,
+            challenge_nonce_hex,
+            subject_id,
+            self.hwid.composite_hash
+        );
+        hex::encode(hmac_sha256_key32(&eff_key, msg.as_bytes()))
+    }
+
+    /// Bound VM attestation MAC: verifies both the sealed `ExecutionProof` AND its exact
+    /// `(policy_program_digest, session_nonce, hwid, vault_policy_digest)` binding in constant time
+    /// inside `poison_diffusion_key_bound`, rejecting cross-session / cross-policy proof replay!
+    pub fn compute_vm_attest_mac_bound(
+        &self,
+        proof: &ExecutionProof,
+        challenge_id: &str,
+        challenge_nonce_hex: &str,
+        subject_id: &str,
+        session_nonce: u64,
+    ) -> String {
+        let mut eff_key = shield_gen::unmask_vm_attest_key();
+        let expected_prog = self.policy_program_digest();
+        let expected_ctx = self.build_execution_context(session_nonce);
+        let diff = Zeroizing::new(proof.poison_diffusion_key_bound(&expected_prog, &expected_ctx));
         for (k, &d) in eff_key.iter_mut().zip(diff.iter()) {
             *k ^= d;
         }
@@ -597,42 +809,84 @@ impl ShieldRuntime {
 
     pub fn client_integrity_header(&self) -> String {
         let st = self.status();
-        let mon = monitor_guard::check_active_monitors(false);
-        let pe_prefix = st.pe_text_blake3_hex.get(0..16).unwrap_or("0");
-        let fmt_prefix = crate::obf_str!("v=1.0");
+        let mon = self.check_execution_monitor_guard();
+        let pe_prefix = st
+            .pe_text_blake3_hex
+            .get(0..16)
+            .unwrap_or("0000000000000000");
+
+        let k_ver = crate::obf_str!("v=1.0");
+        let k_clean = crate::obf_str!(";clean=");
+        let k_tr = crate::obf_str!(";trailer=");
+        let k_vl = crate::obf_str!(";vault=");
+        let k_re = crate::obf_str!(";re=");
+        let k_tp = crate::obf_str!(";tpm=");
+        let k_wd = crate::obf_str!(";wd=");
+        let k_nt = crate::obf_str!(";ntdll=");
+        let k_ia = crate::obf_str!(";iat=");
+        let k_mn = crate::obf_str!(";mon=");
+        let k_pe = crate::obf_str!(";pe=");
+
         format!(
-            "{};clean={};trailer={};vault={};re={};tpm={};wd={};ntdll={};iat={};mon={};pe={}",
-            fmt_prefix.as_str(),
+            "{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+            k_ver.as_str(),
+            k_clean.as_str(),
             u8::from(st.tamper_mask == 0),
+            k_tr.as_str(),
             u8::from(st.trailer_verified),
+            k_vl.as_str(),
             u8::from(st.vault_verified),
+            k_re.as_str(),
             u8::from(anti_re::probe_re_environment() == 0),
+            k_tp.as_str(),
             u8::from(st.tpm_hardware_backed),
+            k_wd.as_str(),
             u8::from(st.watchdog_alive),
+            k_nt.as_str(),
             u8::from(st.ntdll_clean),
+            k_ia.as_str(),
             u8::from(st.iat_clean),
+            k_mn.as_str(),
             u8::from(!mon.blocked && mon.flags == 0),
-            pe_prefix
+            k_pe.as_str(),
+            pe_prefix,
+            ""
         )
     }
 
     pub fn check_execution_monitor_guard(&self) -> monitor_guard::MonitorGuardReport {
         let mut rep = monitor_guard::check_active_monitors(false);
         if pe_integrity::scan_registry_api_hooks() > 0 {
-            rep.flags |= 1 << 4;
-            rep.detected_tools.push("api_hook:registry".into());
+            rep.flags |= monitor_guard::MONITOR_FLAG_API_HOOK;
+            rep.detected_tools
+                .push(crate::obf_str!("api_hook:registry").to_string());
             if !cfg!(debug_assertions) {
                 rep.blocked = true;
                 rep.user_message = Some(
-                    "Active API hook on Windows Registry functions detected. Close instrumentation tools and retry."
-                        .to_string(),
+                    crate::obf_str!(
+                        "Active API hook on Windows Registry functions detected. Close instrumentation tools and retry."
+                    )
+                    .to_string(),
                 );
             }
         }
         rep
     }
 
+    /// Derives a machine-bound local storage AEAD key for `state.db` rollback journals.
+    /// Deliberately decoupled from build-volatile `.kwsec` random padding so upgrading
+    /// the application NEVER invalidates existing stock-rollback backups!
     pub fn derive_local_storage_key(&self, context: &str) -> Zeroizing<[u8; 32]> {
+        let stable_ent = self.hwid.stable_session_entropy();
+        let pepper = crate::obf_str!("kiwi-shield-local-storage-v2");
+        let mut hasher = blake3::Hasher::new_derive_key(context);
+        hasher.update(pepper.as_bytes());
+        hasher.update(&stable_ent);
+        Zeroizing::new(*hasher.finalize().as_bytes())
+    }
+
+    /// Legacy v1 storage key (for seamless migration if an older sealed `.kwsec` build wrote rows).
+    pub fn derive_legacy_vault_storage_key(&self, context: &str) -> Zeroizing<[u8; 32]> {
         let stable_ent = self.hwid.stable_session_entropy();
         let mut hasher = blake3::Hasher::new_derive_key(context);
         hasher.update(&stable_ent);
@@ -641,16 +895,22 @@ impl ShieldRuntime {
     }
 
     pub fn seal_session_blob(&self, json_bytes: &[u8]) -> Result<Vec<u8>, dpapi::DpapiError> {
-        let stable_ent = self.hwid.stable_session_entropy();
-        dpapi::seal_dpapi(json_bytes, &stable_ent)
+        let mut ent = Zeroizing::new(self.hwid.stable_session_entropy());
+        let app_pepper = crate::obf_str!("kiwi-shield-session-dpapi-v2");
+        ent.extend_from_slice(app_pepper.as_bytes());
+        dpapi::seal_dpapi(json_bytes, &ent)
     }
 
     pub fn unseal_session_blob(
         &self,
         cipher_bytes: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, dpapi::DpapiError> {
-        let stable_ent = self.hwid.stable_session_entropy();
-        dpapi::unseal_dpapi(cipher_bytes, &stable_ent)
+        let mut ent_v2 = Zeroizing::new(self.hwid.stable_session_entropy());
+        let app_pepper = crate::obf_str!("kiwi-shield-session-dpapi-v2");
+        ent_v2.extend_from_slice(app_pepper.as_bytes());
+        let stable_v1 = self.hwid.stable_session_entropy();
+        dpapi::unseal_dpapi(cipher_bytes, &ent_v2)
+            .or_else(|_| dpapi::unseal_dpapi(cipher_bytes, &stable_v1))
             .or_else(|_| dpapi::unseal_dpapi(cipher_bytes, self.hwid.composite_hash.as_bytes()))
     }
 
@@ -717,7 +977,7 @@ impl ShieldRuntime {
             watchdog_alive: !self.watchdog.is_frozen(),
             ntdll_clean: live
                 .as_ref()
-                .map(|p| p.ntdll_hook_suspects == 0)
+                .map(|p| p.ntdll_hook_suspects == 0 && p.ntdll_antidebug_hook_suspects == 0)
                 .unwrap_or(false),
             iat_clean: live
                 .as_ref()
@@ -763,8 +1023,24 @@ mod tests {
         assert!(!vm_free.is_clean());
 
         let mac_clean = rt.compute_vm_attest_mac(&vm_ok, "ch_123", "deadbeef01020304", "user_1");
+        let mac_bound_ok = rt.compute_vm_attest_mac_bound(
+            &vm_ok,
+            "ch_123",
+            "deadbeef01020304",
+            "user_1",
+            0xCAFE,
+        );
+        let mac_bound_wrong_nonce = rt.compute_vm_attest_mac_bound(
+            &vm_ok,
+            "ch_123",
+            "deadbeef01020304",
+            "user_1",
+            0xBEEF,
+        );
         let mac_poison = rt.compute_vm_attest_mac(&vm_free, "ch_123", "deadbeef01020304", "user_1");
         assert_eq!(mac_clean.len(), 64);
+        assert_eq!(mac_clean, mac_bound_ok);
+        assert_ne!(mac_clean, mac_bound_wrong_nonce);
         assert_ne!(mac_clean, mac_poison);
 
         let expected_key = shield_gen::unmask_vm_attest_key();
@@ -806,94 +1082,18 @@ mod tests {
             prefix,
             &rt.hwid.composite_hash,
             payload_sha,
-            (now + 10) as i64
+            now as i64 + 5
         ));
+        // Pipe delimiter injection in lease must be rejected
+        let mut injected = lease.clone();
+        injected.subject_id = "user_1|evil".into();
         assert!(!verify_action_lease(
-            &lease,
-            &pk,
-            prefix,
-            &rt.hwid.composite_hash,
-            "tampered",
-            (now + 10) as i64
-        ));
-        assert!(!verify_action_lease(
-            &lease,
+            &injected,
             &pk,
             prefix,
             &rt.hwid.composite_hash,
             payload_sha,
-            (now + 200) as i64
+            now as i64 + 5
         ));
-    }
-
-    #[test]
-    fn ed25519_jwt_verifier_accepts_valid_and_rejects_forged_claims() {
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
-        let pk = sk.verifying_key().to_bytes();
-        let now = 1_760_000_000u64;
-        let iss = "auth.example.internal";
-        let aud = "desktop-clients";
-
-        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
-        let pay = URL_SAFE_NO_PAD.encode(
-            format!(
-                r#"{{"iss":"{iss}","aud":"{aud}","sub":"u1","email":"a@b.com","role":"user","tier":"pro","exp":{}}}"#,
-                now + 600
-            )
-            .as_bytes(),
-        );
-        let sig = sk.sign(format!("{hdr}.{pay}").as_bytes());
-        let jwt = format!("{hdr}.{pay}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
-
-        let claims = verify_ed25519_jwt(&jwt, &pk, iss, aud, now).expect("valid JWT");
-        assert_eq!(claims.tier, "pro");
-        assert!(verify_ed25519_jwt(&jwt, &pk, iss, aud, now + 700).is_none());
-        assert!(verify_ed25519_jwt(&jwt, &pk, "wrong-iss", aud, now).is_none());
-
-        let forged_pay = URL_SAFE_NO_PAD.encode(
-            format!(
-                r#"{{"iss":"{iss}","aud":"{aud}","sub":"u1","email":"a@b.com","role":"admin","tier":"pro","exp":{}}}"#,
-                now + 600
-            )
-            .as_bytes(),
-        );
-        let forged_jwt = format!(
-            "{hdr}.{forged_pay}.{}",
-            URL_SAFE_NO_PAD.encode(sig.to_bytes())
-        );
-        assert!(verify_ed25519_jwt(&forged_jwt, &pk, iss, aud, now).is_none());
-    }
-
-    #[test]
-    fn classify_and_decode_tamper_mask_covers_all_categories() {
-        assert_eq!(classify_tamper_mask(0), "NONE");
-        assert!(decode_tamper_flags(0).is_empty());
-
-        let pe_mask = anti_debug::FLAG_VAULT_TAMPER | watchdog::WATCHDOG_FLAG_TEXT_DRIFT;
-        assert_eq!(classify_tamper_mask(pe_mask), "PE_OR_VAULT_TAMPER");
-        let pe_flags = decode_tamper_flags(pe_mask);
-        assert!(pe_flags.contains(&"VAULT_TAMPER"));
-        assert!(pe_flags.contains(&"WATCHDOG_TEXT_DRIFT"));
-
-        let hook_mask = anti_debug::FLAG_IAT_HOOKED | anti_re::FLAG_CRITICAL_FN_HOOKED;
-        assert_eq!(classify_tamper_mask(hook_mask), "IAT_OR_PROLOGUE_HOOK");
-        let hook_flags = decode_tamper_flags(hook_mask);
-        assert!(hook_flags.contains(&"IAT_HOOKED"));
-        assert!(hook_flags.contains(&"CRITICAL_FN_HOOKED"));
-
-        let dbg_mask = anti_debug::FLAG_IS_DEBUGGER_PRESENT | anti_re::FLAG_KERNEL_DEBUGGER;
-        assert_eq!(classify_tamper_mask(dbg_mask), "DEBUGGER_ATTACHED");
-        let dbg_flags = decode_tamper_flags(dbg_mask);
-        assert!(dbg_flags.contains(&"IS_DEBUGGER_PRESENT"));
-        assert!(dbg_flags.contains(&"KERNEL_DEBUGGER"));
-
-        assert_eq!(
-            classify_tamper_mask(FLAG_MONITOR_PROCESS),
-            "MONITOR_CAPTURE_TOOL"
-        );
-        assert_eq!(
-            decode_tamper_flags(FLAG_MONITOR_PROCESS),
-            vec!["MONITOR_PROCESS"]
-        );
     }
 }

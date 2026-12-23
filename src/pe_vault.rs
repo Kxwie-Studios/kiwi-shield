@@ -1,6 +1,6 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -12,13 +12,17 @@ pub const VAULT_HEADER_LEN: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
-    #[error("PE .kwsec vault section not present")]
+    #[cfg_attr(debug_assertions, error("PE vault section not present"))]
+    #[cfg_attr(not(debug_assertions), error("v1"))]
     SectionMissing,
-    #[error("malformed .kwsec vault envelope")]
+    #[cfg_attr(debug_assertions, error("malformed vault envelope"))]
+    #[cfg_attr(not(debug_assertions), error("v2"))]
     MalformedEnvelope,
-    #[error("Ed25519 vault signature verification failed")]
+    #[cfg_attr(debug_assertions, error("Ed25519 vault signature verification failed"))]
+    #[cfg_attr(not(debug_assertions), error("v3"))]
     InvalidSignature,
-    #[error("AEAD decryption failed due to code integrity mismatch")]
+    #[cfg_attr(debug_assertions, error("AEAD decryption failed due to code integrity mismatch"))]
+    #[cfg_attr(not(debug_assertions), error("v4"))]
     IntegrityKeyMismatch,
 }
 
@@ -90,6 +94,9 @@ pub fn open_vault_blob(
     rdata_blake3: &[u8; 32],
     verifying_pubkey: &[u8; 32],
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    if verifying_pubkey == &[0u8; 32] {
+        return Err(VaultError::InvalidSignature);
+    }
     if blob.len() < VAULT_HEADER_LEN + 16 {
         return Err(VaultError::MalformedEnvelope);
     }
@@ -124,11 +131,14 @@ pub fn open_vault_blob(
     let ciphertext = &blob[VAULT_HEADER_LEN..VAULT_HEADER_LEN + ct_len];
 
     let vk = VerifyingKey::from_bytes(verifying_pubkey).map_err(|_| VaultError::InvalidSignature)?;
+    if vk.is_weak() {
+        return Err(VaultError::InvalidSignature);
+    }
     let mut sig_input = Vec::with_capacity(64 + ciphertext.len());
     sig_input.extend_from_slice(&blob[0..64]);
     sig_input.extend_from_slice(ciphertext);
     let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(&sig_input, &sig)
+    vk.verify_strict(&sig_input, &sig)
         .map_err(|_| VaultError::InvalidSignature)?;
 
     let key = derive_vault_key(&salt, text_blake3, rdata_blake3);
@@ -149,43 +159,58 @@ pub fn open_vault_blob(
 #[cfg(windows)]
 #[kiwi_obf_macro::kiwi_obf]
 pub fn read_live_kwsec_section() -> Option<Vec<u8>> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-
     unsafe {
-        let hmod = GetModuleHandleW(PCWSTR::null()).ok()?;
-        let base = hmod.0 as *const u8;
-        if base.is_null() || *base != b'M' || *base.add(1) != b'Z' {
+        let base = crate::api_resolver::own_image_base()?;
+        if *base != b'M' || *base.add(1) != b'Z' {
             return None;
         }
-        let e_lfanew = u32::from_le_bytes(*(base.add(0x3C) as *const [u8; 4])) as usize;
-        if e_lfanew > 0x10_0000 {
+        let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
+            base.add(0x3C) as *const [u8; 4],
+        )) as usize;
+        if !(0x40..=0x10_0000).contains(&e_lfanew) {
             return None;
         }
         let nt = base.add(e_lfanew);
-        if *nt != b'P' || *nt.add(1) != b'E' {
+        if *nt != b'P' || *nt.add(1) != b'E' || *nt.add(2) != 0 || *nt.add(3) != 0 {
             return None;
         }
-        let size_of_image = u32::from_le_bytes(*(nt.add(24 + 56) as *const [u8; 4])) as usize;
-        let num_sections = u16::from_le_bytes(*(nt.add(6) as *const [u8; 2])) as usize;
-        let opt_hdr_size = u16::from_le_bytes(*(nt.add(20) as *const [u8; 2])) as usize;
+        let size_of_image = u32::from_le_bytes(core::ptr::read_unaligned(
+            nt.add(24 + 56) as *const [u8; 4],
+        )) as usize;
+        let num_sections =
+            u16::from_le_bytes(core::ptr::read_unaligned(nt.add(6) as *const [u8; 2])) as usize;
+        let opt_hdr_size =
+            u16::from_le_bytes(core::ptr::read_unaligned(nt.add(20) as *const [u8; 2])) as usize;
         let sec_table = nt.add(24 + opt_hdr_size);
         let target_name = crate::obf_bytes!(crate::shield_gen::SHIELD_VAULT_SECTION);
 
+        let mut found: Option<Vec<u8>> = None;
         for i in 0..num_sections {
             let sec = sec_table.add(i * 40);
             let name = core::slice::from_raw_parts(sec, 8);
             if name == &target_name[..] {
-                let vsize = u32::from_le_bytes(*(sec.add(8) as *const [u8; 4])) as usize;
-                let va = u32::from_le_bytes(*(sec.add(12) as *const [u8; 4])) as usize;
-                let rsize = u32::from_le_bytes(*(sec.add(16) as *const [u8; 4])) as usize;
+                // Reject duplicate vault section names (section-smuggling defense)
+                if found.is_some() {
+                    return None;
+                }
+                let vsize = u32::from_le_bytes(core::ptr::read_unaligned(
+                    sec.add(8) as *const [u8; 4],
+                )) as usize;
+                let va = u32::from_le_bytes(core::ptr::read_unaligned(
+                    sec.add(12) as *const [u8; 4],
+                )) as usize;
+                let rsize = u32::from_le_bytes(core::ptr::read_unaligned(
+                    sec.add(16) as *const [u8; 4],
+                )) as usize;
                 let len = vsize.min(rsize);
                 if len >= VAULT_HEADER_LEN && va.saturating_add(len) <= size_of_image {
-                    return Some(core::slice::from_raw_parts(base.add(va), len).to_vec());
+                    found = Some(core::slice::from_raw_parts(base.add(va), len).to_vec());
+                } else {
+                    return None;
                 }
             }
         }
-        None
+        found
     }
 }
 
@@ -228,6 +253,12 @@ mod tests {
         let sealed = seal_vault_blob(payload, &text_h, &rdata_h, 0x01, &sk).unwrap();
         let opened = open_vault_blob(&sealed, &text_h, &rdata_h, &pk).unwrap();
         assert_eq!(&*opened, payload);
+
+        // Zero / weak pubkey must fail closed
+        assert!(matches!(
+            open_vault_blob(&sealed, &text_h, &rdata_h, &[0u8; 32]),
+            Err(VaultError::InvalidSignature)
+        ));
 
         let mut tampered_text = text_h;
         tampered_text[0] ^= 1;

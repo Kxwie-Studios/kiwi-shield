@@ -14,9 +14,34 @@ pub enum DpapiError {
 }
 
 #[cfg(windows)]
+struct LocalAllocGuard {
+    ptr: *mut u8,
+    len: usize,
+    zeroize_on_drop: bool,
+}
+
+#[cfg(windows)]
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        if !self.ptr.is_null() {
+            unsafe {
+                if self.zeroize_on_drop && self.len > 0 {
+                    let slice_mut = core::slice::from_raw_parts_mut(self.ptr, self.len);
+                    zeroize::Zeroize::zeroize(slice_mut);
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = LocalFree(HLOCAL(self.ptr.cast()));
+            }
+            self.ptr = core::ptr::null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn seal_dpapi(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, DpapiError> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -24,13 +49,22 @@ pub fn seal_dpapi(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, DpapiErro
     let data_len = u32::try_from(plaintext.len()).map_err(|_| DpapiError::InputTooLarge)?;
     let ent_len = u32::try_from(entropy.len()).map_err(|_| DpapiError::InputTooLarge)?;
 
+    let mut empty_byte = 0u8;
     let data_in = CRYPT_INTEGER_BLOB {
         cbData: data_len,
-        pbData: plaintext.as_ptr() as *mut u8,
+        pbData: if plaintext.is_empty() {
+            &mut empty_byte as *mut u8
+        } else {
+            plaintext.as_ptr() as *mut u8
+        },
     };
     let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: ent_len,
-        pbData: entropy.as_ptr() as *mut u8,
+        pbData: if entropy.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            entropy.as_ptr() as *mut u8
+        },
     };
     let mut data_out = CRYPT_INTEGER_BLOB::default();
 
@@ -38,7 +72,11 @@ pub fn seal_dpapi(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, DpapiErro
         CryptProtectData(
             &data_in,
             PCWSTR::null(),
-            if entropy.is_empty() { None } else { Some(&ent_blob) },
+            if entropy.is_empty() {
+                None
+            } else {
+                Some(&ent_blob)
+            },
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -46,21 +84,22 @@ pub fn seal_dpapi(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, DpapiErro
         )
         .map_err(|e| DpapiError::ProtectFailed(e.to_string()))?;
 
+        let _guard = LocalAllocGuard {
+            ptr: data_out.pbData,
+            len: data_out.cbData as usize,
+            zeroize_on_drop: false,
+        };
         let out = if data_out.pbData.is_null() || data_out.cbData == 0 {
             Vec::new()
         } else {
             core::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec()
         };
-        if !data_out.pbData.is_null() {
-            let _ = LocalFree(HLOCAL(data_out.pbData.cast()));
-        }
         Ok(out)
     }
 }
 
 #[cfg(windows)]
 pub fn unseal_dpapi(ciphertext: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u8>>, DpapiError> {
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -68,13 +107,22 @@ pub fn unseal_dpapi(ciphertext: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u
     let data_len = u32::try_from(ciphertext.len()).map_err(|_| DpapiError::InputTooLarge)?;
     let ent_len = u32::try_from(entropy.len()).map_err(|_| DpapiError::InputTooLarge)?;
 
+    let mut empty_byte = 0u8;
     let data_in = CRYPT_INTEGER_BLOB {
         cbData: data_len,
-        pbData: ciphertext.as_ptr() as *mut u8,
+        pbData: if ciphertext.is_empty() {
+            &mut empty_byte as *mut u8
+        } else {
+            ciphertext.as_ptr() as *mut u8
+        },
     };
     let ent_blob = CRYPT_INTEGER_BLOB {
         cbData: ent_len,
-        pbData: entropy.as_ptr() as *mut u8,
+        pbData: if entropy.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            entropy.as_ptr() as *mut u8
+        },
     };
     let mut data_out = CRYPT_INTEGER_BLOB::default();
 
@@ -82,7 +130,11 @@ pub fn unseal_dpapi(ciphertext: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u
         CryptUnprotectData(
             &data_in,
             None,
-            if entropy.is_empty() { None } else { Some(&ent_blob) },
+            if entropy.is_empty() {
+                None
+            } else {
+                Some(&ent_blob)
+            },
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -90,19 +142,17 @@ pub fn unseal_dpapi(ciphertext: &[u8], entropy: &[u8]) -> Result<Zeroizing<Vec<u
         )
         .map_err(|e| DpapiError::UnprotectFailed(e.to_string()))?;
 
+        let _guard = LocalAllocGuard {
+            ptr: data_out.pbData,
+            len: data_out.cbData as usize,
+            zeroize_on_drop: true,
+        };
         let out = if data_out.pbData.is_null() || data_out.cbData == 0 {
             Zeroizing::new(Vec::new())
         } else {
-            let slice_mut =
-                core::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize);
-            let copied = Zeroizing::new(slice_mut.to_vec());
-            zeroize::Zeroize::zeroize(slice_mut);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-            copied
+            let slice = core::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
+            Zeroizing::new(slice.to_vec())
         };
-        if !data_out.pbData.is_null() {
-            let _ = LocalFree(HLOCAL(data_out.pbData.cast()));
-        }
         Ok(out)
     }
 }
