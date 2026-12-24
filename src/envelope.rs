@@ -16,6 +16,7 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const ENVELOPE_HKDF_INFO: &str = "kiwi-shield-envelope-v1";
+pub const ENVELOPE_HKDF_INFO_V2: &str = "kiwi-shield-envelope-v2";
 const MAX_ENVELOPE_CIPHERTEXT_LEN: usize = 16 * 1024 * 1024;
 
 #[cfg(windows)]
@@ -123,19 +124,24 @@ impl Drop for LockedPlaintext {
         };
         if !self.ptr.is_null() && self.alloc_len > 0 {
             unsafe {
-                if self.readonly {
+                let writable = if self.readonly {
                     let mut old_prot = PAGE_PROTECTION_FLAGS::default();
-                    let _ = VirtualProtect(
+                    VirtualProtect(
                         self.ptr.cast(),
                         self.alloc_len,
                         PAGE_READWRITE,
                         &mut old_prot,
-                    );
+                    )
+                    .is_ok()
+                } else {
+                    true
+                };
+                if writable {
+                    for i in 0..self.alloc_len {
+                        core::ptr::write_volatile(self.ptr.add(i), 0u8);
+                    }
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                 }
-                for i in 0..self.alloc_len {
-                    core::ptr::write_volatile(self.ptr.add(i), 0u8);
-                }
-                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                 if self.locked {
                     let _ = VirtualUnlock(self.ptr.cast(), self.alloc_len);
                 }
@@ -277,9 +283,6 @@ impl EphemeralSessionKey {
         )
     }
 
-    /// Context-bound envelope unwrap: verifies the sealed `ExecutionProof` against both the
-    /// expected program digest and live `ExecutionContext` (nonce/HWID/policy) inside the
-    /// constant-time key diffusion layer so cross-session/cross-policy VM proofs fail AEAD.
     #[allow(clippy::too_many_arguments)]
     pub fn unwrap_envelope_bound(
         &self,
@@ -310,6 +313,43 @@ impl EphemeralSessionKey {
             &diffusion,
             now_epoch,
             challenge_nonce_hex,
+            true,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn unwrap_envelope_v2_bound(
+        &self,
+        env: &SignedJitEnvelope,
+        server_pubkey_bytes: &[u8; 32],
+        vm_proof: &ExecutionProof,
+        expected_program_digest: &[u8; 32],
+        expected_ctx: &ExecutionContext<'_>,
+        now_epoch: i64,
+        expected_challenge_id: Option<&str>,
+        challenge_nonce_hex: Option<&str>,
+    ) -> Result<LockedPlaintext, EnvelopeError> {
+        if env.watermark_id.len() < 4 || env.watermark_id.contains('|') {
+            return Err(EnvelopeError::InvalidSignature);
+        }
+        if let Some(exp_cid) = expected_challenge_id {
+            if env.challenge_id.as_deref() != Some(exp_cid) || exp_cid.contains('|') {
+                return Err(EnvelopeError::InvalidSignature);
+            }
+        }
+        let diffusion = Zeroizing::new(
+            vm_proof.poison_diffusion_key_bound(expected_program_digest, expected_ctx),
+        );
+        self.unwrap_inner(
+            env,
+            server_pubkey_bytes,
+            vm_proof,
+            &diffusion,
+            now_epoch,
+            challenge_nonce_hex,
+            true,
+            true,
         )
     }
 
@@ -329,9 +369,12 @@ impl EphemeralSessionKey {
             &diffusion,
             now_epoch,
             challenge_nonce_hex,
+            false,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unwrap_inner(
         &self,
         env: &SignedJitEnvelope,
@@ -340,11 +383,14 @@ impl EphemeralSessionKey {
         diffusion: &Zeroizing<[u8; 32]>,
         now_epoch: i64,
         challenge_nonce_hex: Option<&str>,
+        silent_poison: bool,
+        bind_transcript_hkdf: bool,
     ) -> Result<LockedPlaintext, EnvelopeError> {
         if server_pubkey_bytes == &[0u8; 32] {
             return Err(EnvelopeError::InvalidServerKey);
         }
-        if env.watermark_id.contains('|')
+        if env.watermark_id.len() < 4
+            || env.watermark_id.contains('|')
             || env.challenge_id.as_deref().is_some_and(|c| c.contains('|'))
         {
             return Err(EnvelopeError::InvalidSignature);
@@ -416,12 +462,27 @@ impl EphemeralSessionKey {
                             return Err(EnvelopeError::DecryptionFailed);
                         }
                         let hk = Hkdf::<Sha256>::new(Some(&nonce_arr), shared.as_bytes());
-                        let base_info = crate::obf_str!("kiwi-shield-envelope-v1");
-                        let hkdf_info = match challenge_nonce_hex {
-                            Some(nonce_hex) if !nonce_hex.is_empty() => {
-                                Zeroizing::new(format!("{}:{nonce_hex}", base_info.as_str()))
+                        let hkdf_info = if bind_transcript_hkdf {
+                            let base_v2 = crate::obf_str!("kiwi-shield-envelope-v2");
+                            let cid = env.challenge_id.as_deref().unwrap_or("");
+                            let cnonce = challenge_nonce_hex.unwrap_or("");
+                            Zeroizing::new(format!(
+                                "{}|{}|{}|{}|{}|{}",
+                                base_v2.as_str(),
+                                self.public_b64,
+                                env.server_ephemeral_pub_b64,
+                                env.watermark_id,
+                                cid,
+                                cnonce
+                            ))
+                        } else {
+                            let base_info = crate::obf_str!("kiwi-shield-envelope-v1");
+                            match challenge_nonce_hex {
+                                Some(nonce_hex) if !nonce_hex.is_empty() => {
+                                    Zeroizing::new(format!("{}:{nonce_hex}", base_info.as_str()))
+                                }
+                                _ => Zeroizing::new(base_info.to_string()),
                             }
-                            _ => Zeroizing::new(base_info.to_string()),
                         };
                         hk.expand(hkdf_info.as_bytes(), aead_key.as_mut())
                             .map_err(|_| EnvelopeError::DecryptionFailed)?;
@@ -437,7 +498,7 @@ impl EphemeralSessionKey {
                     for (k, &d) in aead_key.iter_mut().zip(diffusion.iter()) {
                         *k ^= d;
                     }
-                    if !vm_proof.is_clean() {
+                    if !silent_poison && !vm_proof.is_clean() {
                         stage_err = Some(EnvelopeError::UntrustedExecutionContext);
                     }
                 }

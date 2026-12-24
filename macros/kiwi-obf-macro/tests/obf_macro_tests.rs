@@ -346,3 +346,23 @@ fn mod_hash_and_api_hash_fnv1a_parity() {
     assert_eq!(API_EXACT, ref_fnv1a_64_exact("NtQueryInformationProcess"));
     assert_eq!(API_LOWER, ref_fnv1a_64_exact("ntqueryinformationprocess"));
 }
+
+#[kiwi_obf]
+fn borrowed_iter_copied_compiles_cleanly(items: Vec<u32>) -> u32 {
+    let copied = items.iter().copied();
+    copied.sum()
+}
+
+#[kiwi_obf(strict)]
+fn strict_flattened_with_use_item(a: u32, b: u32) -> u32 {
+    use core::num::Wrapping;
+    let x = Wrapping(a) + Wrapping(b);
+    let y = x.0.rotate_left(3);
+    y ^ 0x55AA
+}
+
+#[test]
+fn kiwi_obf_handles_borrowing_copied_and_strict_with_items() {
+    assert_eq!(borrowed_iter_copied_compiles_cleanly(vec![10, 20, 12]), 42);
+    assert_eq!(strict_flattened_with_use_item(5, 7), (12u32.rotate_left(3)) ^ 0x55AA);
+}

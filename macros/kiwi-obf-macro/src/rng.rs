@@ -1,12 +1,21 @@
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Monotonic per-process invocation counter ensuring two macro expansions on the
-/// same source line or inside the same `macro_rules!` invocation never collide.
-static CALLSITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+type CallsiteKey = (String, Vec<u8>, usize, usize);
+static CALLSITE_COUNTS: OnceLock<Mutex<HashMap<CallsiteKey, u64>>> = OnceLock::new();
+
+fn next_callsite_seq(domain: &str, context: &[u8], line: usize, col: usize) -> u64 {
+    let map = CALLSITE_COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (domain.to_string(), context.to_vec(), line, col);
+    let entry = guard.entry(key).or_insert(0);
+    let seq = *entry;
+    *entry = entry.wrapping_add(1);
+    seq
+}
 
 /// Lazily initialized per-process random root key used ONLY when neither
 /// `KIWI_SHIELD_BUILD_SECRET`, `KIWI_SHIELD_BUILD_SEED`, nor `KIWI_OBF_SEED` is set.
@@ -135,7 +144,7 @@ pub struct MacroRng {
 
 impl MacroRng {
     pub fn for_callsite(domain: &str, context: &[u8], line: usize, col: usize) -> Self {
-        let seq = CALLSITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seq = next_callsite_seq(domain, context, line, col);
         let secret = read_non_empty_env("KIWI_SHIELD_BUILD_SECRET");
         let build_seed = read_non_empty_env("KIWI_SHIELD_BUILD_SEED");
         let obf_seed = read_non_empty_env("KIWI_OBF_SEED");

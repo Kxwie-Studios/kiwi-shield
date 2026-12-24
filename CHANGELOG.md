@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.3.0
+
+### Added
+- Upgraded `kiwi-vm` dependency to `v1.3.0`: `ShieldRuntime` now holds a persistent module-bounded `KiwiVm` (`VmConfig::code_bounds`), executes full 256-bit 30-slot v2 entitlement policies (`.text`, `.rdata`, `pe_structural_blake3`), and exposes `compute_vm_attest_mac_v2_bound` coupled to `ExecutionProof::derive_release_key` and `challenge_commitment_bound`.
+- Transcript-bound `unwrap_envelope_v2_bound` (binding client/server X25519 keys, watermark, and challenge ID into HKDF info) with branchless silent AEAD failure (`DecryptionFailed`) on poisoned VM proofs.
+- Trailer v2 (`KWSIGV2!`, `SignedIntegrityTrailerV2`) signing `expected_structural_blake3`, LoadConfig XFG pointer normalization (`+280/+288/+296`), and `FLAG_MONITOR_DOS_DEVICE` + `MONITOR_FLAG_MITM_PROXY` wiring.
+- ECDSA P-256 low-S normalization (`normalize_p256_low_s`), CNG P-256 verification (`verify_dpop_proof`), and `#[kiwi_obf(strict)]` with `Stmt::Item` hoisting.
+
+### Fixed
+- Eliminated release-build false positives in `anti_re::is_critical_fn_hooked` by replacing raw byte scanning with a full x86_64 instruction-boundary prologue decoder and full trampoline checks.
+- Synchronized PEB `InMemoryOrderModuleList` and EAT traversal under `LdrLockLoaderLock`/`LdrUnlockLoaderLock`, cached `monitor_guard` API handles without per-scan `FreeLibrary`, and hardened `own_image_base()` via `VirtualQuery` `MEM_IMAGE` checks.
+- Guarded `PEB->ProcessHeap` debug-flag reads against Windows 10/11 Segment Heap (`SegmentSignature == 0xFFEEFFEE`), validated `FF 25` indirect-jump slots via `VirtualQuery` before dereferencing, enforced full PE header/reloc region bounds, checked `VirtualProtect` in `LockedPlaintext::drop`, enforced System32 validation on Delay-Load IATs, and failed closed when Tier-1 `ntdll` stubs cannot be read.
+- Hardened `verify_ed25519_jwt` (`nbf`, reject `crit`, reject duplicate JSON keys), fixed `watchdog` condvar lost-wakeup race and split non-blocking `is_frozen_fast()`, keyed `heartbeat_chain` with `OsRng`, handled `NTE_EXISTS` without TPM-to-software downgrade, fixed Windows ARM64 compilation, wrapped `kiwi_shield::{obf_wstr!, obf_cstr!}` in `Zeroizing`, and fixed `kiwi-obf-macro` `.copied()` borrow-checking and callsite determinism.
+
 ## v1.2.0
 
 ### Added

@@ -15,23 +15,34 @@ pub enum ObfLevel {
     Heavy,
 }
 
-impl Parse for ObfLevel {
+#[derive(Clone, Copy)]
+struct ObfOptions {
+    level: ObfLevel,
+    strict: bool,
+}
+
+impl Parse for ObfOptions {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        if input.is_empty() {
-            return Ok(Self::Standard);
+        let mut level = ObfLevel::Standard;
+        let mut strict = false;
+        while !input.is_empty() {
+            let ident: Ident = input.parse()?;
+            match ident.to_string().as_str() {
+                "heavy" => level = ObfLevel::Heavy,
+                "standard" | "default" | "light" => level = ObfLevel::Standard,
+                "strict" => strict = true,
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        "expected `#[kiwi_obf]`, `#[kiwi_obf(heavy)]`, or `#[kiwi_obf(strict)]`",
+                    ));
+                }
+            }
+            if !input.is_empty() {
+                let _comma: syn::Token![,] = input.parse()?;
+            }
         }
-        let ident: Ident = input.parse()?;
-        if !input.is_empty() {
-            return Err(input.error("expected `#[kiwi_obf]` or `#[kiwi_obf(heavy)]`"));
-        }
-        match ident.to_string().as_str() {
-            "heavy" => Ok(Self::Heavy),
-            "standard" | "default" | "light" => Ok(Self::Standard),
-            _ => Err(syn::Error::new_spanned(
-                ident,
-                "expected `#[kiwi_obf]` or `#[kiwi_obf(heavy)]`",
-            )),
-        }
+        Ok(Self { level, strict })
     }
 }
 
@@ -539,9 +550,6 @@ fn expr_guaranteed_owned_value(expr: &Expr) -> bool {
                     | "div_euclid"
                     | "ilog2"
                     | "abs_diff"
-                    | "finalize"
-                    | "parse"
-                    | "copied"
                     | "into_owned"
             )
         }
@@ -919,6 +927,7 @@ enum FlatStmtKind {
 }
 
 struct FlatPlan {
+    hoisted_items: Vec<Stmt>,
     vars: Vec<HoistedVar>,
     stmts: Vec<FlatStmtKind>,
     stmt_used_vars: Vec<Vec<usize>>,
@@ -1037,11 +1046,23 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
         }
     }
 
-    // Inspect each top-level statement for flattening eligibility.
-    let mut flat_stmts = Vec::with_capacity(stmts.len());
-    let mut raw_idents_per_stmt: Vec<HashSet<String>> = Vec::with_capacity(stmts.len());
+    let mut hoisted_items: Vec<Stmt> = Vec::new();
+    let mut active_stmts: Vec<&Stmt> = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        if matches!(stmt, Stmt::Item(_)) {
+            hoisted_items.push(stmt.clone());
+        } else {
+            active_stmts.push(stmt);
+        }
+    }
+    if active_stmts.len() < 2 {
+        return None;
+    }
 
-    for (stmt_idx, stmt) in stmts.iter().enumerate() {
+    let mut flat_stmts = Vec::with_capacity(active_stmts.len());
+    let mut raw_idents_per_stmt: Vec<HashSet<String>> = Vec::with_capacity(active_stmts.len());
+
+    for (stmt_idx, &stmt) in active_stmts.iter().enumerate() {
         if stmt_contains_forbidden_construct(stmt) {
             return None;
         }
@@ -1050,7 +1071,7 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
         collect_stmt_free_idents(stmt, &mut used_idents);
 
         match stmt {
-            Stmt::Item(_) => return None,
+            Stmt::Item(_) => unreachable!(),
             Stmt::Macro(sm) => {
                 if !sm.attrs.is_empty() {
                     return None;
@@ -1122,16 +1143,14 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
         raw_idents_per_stmt.push(used_idents);
     }
 
-    // Check assignments across statements against the complete set of hoisted names.
     let hoisted_names: HashSet<String> = name_to_var.keys().cloned().collect();
-    for stmt in stmts {
+    for &stmt in &active_stmts {
         if stmt_has_unsafe_assignment(stmt, &hoisted_names) {
             return None;
         }
     }
 
-    // Compute per-statement hoisted variable accesses & last-use index for each hoisted var.
-    let mut stmt_used_vars: Vec<Vec<usize>> = Vec::with_capacity(stmts.len());
+    let mut stmt_used_vars: Vec<Vec<usize>> = Vec::with_capacity(active_stmts.len());
     for (stmt_idx, idents) in raw_idents_per_stmt.iter().enumerate() {
         let mut used_indices = Vec::new();
         for (var_idx, var) in vars.iter_mut().enumerate() {
@@ -1148,6 +1167,7 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
     }
 
     Some(FlatPlan {
+        hoisted_items,
         vars,
         stmts: flat_stmts,
         stmt_used_vars,
@@ -1336,7 +1356,8 @@ fn emit_match_dispatch(
 }
 
 pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let level = syn::parse_macro_input!(attr as ObfLevel);
+    let opts = syn::parse_macro_input!(attr as ObfOptions);
+    let level = opts.level;
     let input = syn::parse_macro_input!(item as ItemFn);
 
     let attrs = &input.attrs;
@@ -1402,13 +1423,20 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let enc_init = mask_cfg.encode(s_init, init_mask);
 
-    // Try statement-level AST CFG flattening first; seamlessly fall back to
-    // closure-free direct-exec dispatcher whenever needed.
     let flat_plan = try_plan_statement_flattening(&input);
+    if opts.strict && flat_plan.is_none() {
+        return syn::Error::new_spanned(
+            &sig.ident,
+            "#[kiwi_obf(strict)] requires statement-level CFG flattening eligibility",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     let mut loop1_ordered_arms: Vec<(u64, TokenStream2)> = Vec::new();
     let mut loop1_shuffled_arms: Vec<(u64, TokenStream2)> = Vec::new();
     let mut slot_decls: Vec<TokenStream2> = Vec::new();
+    let mut hoisted_item_toks: Vec<TokenStream2> = Vec::new();
 
     // Entry state -> pre_states[0] -> ... -> first body state
     let first_body_state = rng.next_unique_state(&mut used_states);
@@ -1438,7 +1466,9 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     if let Some(plan) = flat_plan {
-        // Declare Option slots for hoisted params and locals outside the dispatcher loop.
+        for item_stmt in &plan.hoisted_items {
+            hoisted_item_toks.push(quote! { #item_stmt });
+        }
         for var in &plan.vars {
             let slot = &var.slot_ident;
             if var.decl_stmt.is_none() {
@@ -1753,6 +1783,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
     let expanded = quote! {
         #(#attrs)*
         #vis #sig {
+            #(#hoisted_item_toks)*
             let __kw_marker: u8 = 0;
             let __kw_ent: u64 = ::core::hint::black_box(
                 ((&__kw_marker as *const u8) as usize as u64).rotate_left(#ent_rot)

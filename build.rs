@@ -138,6 +138,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=KIWI_VM_ATTEST_SECRET_HEX");
     println!("cargo:rerun-if-env-changed=KIWI_ALLOW_DEV_ATTEST_SECRET");
     println!("cargo:rerun-if-env-changed=KIWI_TRAILER_MAGIC");
+    println!("cargo:rerun-if-env-changed=KIWI_TRAILER_V2_MAGIC");
     println!("cargo:rerun-if-env-changed=KIWI_VAULT_MAGIC");
     println!("cargo:rerun-if-env-changed=KIWI_VAULT_SECTION");
     println!("cargo:rerun-if-env-changed=CI");
@@ -214,6 +215,12 @@ fn main() {
             .as_deref()
             .map(|s| derive_marker_bytes(s, b"trailer"))
             .unwrap_or(*b"KWSIGV1!")
+    });
+    let trailer_v2_magic = parse_8_bytes("KIWI_TRAILER_V2_MAGIC").unwrap_or_else(|| {
+        secret
+            .as_deref()
+            .map(|s| derive_marker_bytes(s, b"trailer-v2"))
+            .unwrap_or(*b"KWSIGV2!")
     });
     let vault_magic = parse_8_bytes("KIWI_VAULT_MAGIC").unwrap_or_else(|| {
         secret
@@ -320,6 +327,7 @@ fn main() {
          pub const WD_JITTER_SEED: u64 = 0x{wd_jitter_seed:016X};\n\
          pub const WD_JITTER_MUL: u64 = 0x{wd_jitter_mul:016X};\n\
          pub const SHIELD_TRAILER_MAGIC: [u8; 8] = {trailer_magic:?};\n\
+         pub const SHIELD_TRAILER_V2_MAGIC: [u8; 8] = {trailer_v2_magic:?};\n\
          pub const SHIELD_VAULT_MAGIC: [u8; 8] = {vault_magic:?};\n\
          pub const SHIELD_VAULT_SECTION: [u8; 8] = {vault_section:?};\n\
          const ATTEST_KEY_SHARE_0: [u8; 32] = {pad_a:?};\n\

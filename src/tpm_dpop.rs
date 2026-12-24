@@ -33,6 +33,124 @@ pub struct DpopProofHeader {
     pub signature_b64: String,
 }
 
+const P256_ORDER_N: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+];
+
+const P256_HALF_N: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xDE, 0x73, 0x7D, 0x56, 0xD3, 0x8B, 0xCF, 0x42, 0x79, 0xDC, 0xE5, 0x61, 0x7E, 0x31, 0x92, 0xA8,
+];
+
+pub fn normalize_p256_low_s(sig: &mut [u8]) {
+    if sig.len() != 64 {
+        return;
+    }
+    let s = &mut sig[32..64];
+    if *s > P256_HALF_N[..] && *s < P256_ORDER_N[..] {
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let n_b = P256_ORDER_N[i] as u16;
+            let s_b = s[i] as u16 + borrow;
+            if n_b >= s_b {
+                s[i] = (n_b - s_b) as u8;
+                borrow = 0;
+            } else {
+                s[i] = (n_b + 256 - s_b) as u8;
+                borrow = 1;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn verify_dpop_proof(
+    proof: &DpopProofHeader,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    integrity_header: Option<&str>,
+) -> bool {
+    use windows::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptImportKeyPair,
+        BCryptOpenAlgorithmProvider, BCryptVerifySignature, BCRYPT_ALG_HANDLE,
+        BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+        BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+    };
+
+    if proof.jwk.kty != "EC" || proof.jwk.crv != "P-256" {
+        return false;
+    }
+    let Ok(x) = URL_SAFE_NO_PAD.decode(&proof.jwk.x) else {
+        return false;
+    };
+    let Ok(y) = URL_SAFE_NO_PAD.decode(&proof.jwk.y) else {
+        return false;
+    };
+    let Ok(sig) = URL_SAFE_NO_PAD.decode(&proof.signature_b64) else {
+        return false;
+    };
+    if x.len() != 32 || y.len() != 32 || sig.len() != 64 {
+        return false;
+    }
+
+    let body_hash = hex::encode(Sha256::digest(body));
+    let canonical = match integrity_header {
+        Some(hdr) if !hdr.is_empty() => {
+            let int_hash = hex::encode(Sha256::digest(hdr.as_bytes()));
+            format!(
+                "{method}|{path}|{}|{}|{body_hash}|{int_hash}",
+                proof.timestamp, proof.nonce
+            )
+        }
+        _ => format!(
+            "{method}|{path}|{}|{}|{body_hash}",
+            proof.timestamp, proof.nonce
+        ),
+    };
+    let digest = Sha256::digest(canonical.as_bytes());
+
+    let mut blob = Vec::with_capacity(72);
+    blob.extend_from_slice(&0x3153_4345u32.to_le_bytes());
+    blob.extend_from_slice(&32u32.to_le_bytes());
+    blob.extend_from_slice(&x);
+    blob.extend_from_slice(&y);
+
+    unsafe {
+        let mut halg = BCRYPT_ALG_HANDLE::default();
+        if BCryptOpenAlgorithmProvider(
+            &mut halg,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            None,
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut hkey = BCRYPT_KEY_HANDLE::default();
+        let imported = BCryptImportKeyPair(
+            halg,
+            None,
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut hkey,
+            &blob,
+            0,
+        )
+        .is_ok();
+        let verified = if imported {
+            let ok = BCryptVerifySignature(hkey, None, &digest, &sig, BCRYPT_FLAGS(0)).is_ok();
+            let _ = BCryptDestroyKey(hkey);
+            ok
+        } else {
+            false
+        };
+        let _ = BCryptCloseAlgorithmProvider(halg, 0);
+        verified
+    }
+}
+
 #[cfg(windows)]
 struct CachedCngHandles {
     hprov: windows::Win32::Security::Cryptography::NCRYPT_PROV_HANDLE,
@@ -133,37 +251,64 @@ impl DeviceIdentityKey {
                     )));
                 }
 
-                NCryptCreatePersistedKey(
+                const NTE_EXISTS: u32 = 0x8009_000F;
+                match NCryptCreatePersistedKey(
                     guard.hprov,
                     &mut guard.hkey,
                     BCRYPT_ECDSA_P256_ALGORITHM,
                     PCWSTR(key_w.as_ptr()),
                     CERT_KEY_SPEC(0),
                     NCRYPT_FLAGS(0),
-                )
-                .map_err(|e| {
-                    DpopError::ProviderError(format!("CreatePersistedKey({provider}): {e}"))
-                })?;
-
-                // Explicitly lock export policy = 0 (non-exportable private key) and signing-only usage
-                let export_none = 0u32.to_le_bytes();
-                let _ = NCryptSetProperty(
-                    NCRYPT_HANDLE(guard.hkey.0),
-                    NCRYPT_EXPORT_POLICY_PROPERTY,
-                    &export_none,
-                    NCRYPT_SILENT_FLAG,
-                );
-                let usage_sign = NCRYPT_ALLOW_SIGNING_FLAG.to_le_bytes();
-                let _ = NCryptSetProperty(
-                    NCRYPT_HANDLE(guard.hkey.0),
-                    NCRYPT_KEY_USAGE_PROPERTY,
-                    &usage_sign,
-                    NCRYPT_SILENT_FLAG,
-                );
-
-                NCryptFinalizeKey(guard.hkey, NCRYPT_SILENT_FLAG).map_err(|e| {
-                    DpopError::ProviderError(format!("FinalizeKey({provider}): {e}"))
-                })?;
+                ) {
+                    Ok(()) => {
+                        let export_none = 0u32.to_le_bytes();
+                        if let Err(e) = NCryptSetProperty(
+                            NCRYPT_HANDLE(guard.hkey.0),
+                            NCRYPT_EXPORT_POLICY_PROPERTY,
+                            &export_none,
+                            NCRYPT_SILENT_FLAG,
+                        ) {
+                            if !hardware_backed {
+                                return Err(DpopError::ProviderError(format!(
+                                    "SetProperty(ExportPolicy, {provider}): {e}"
+                                )));
+                            }
+                        }
+                        let usage_sign = NCRYPT_ALLOW_SIGNING_FLAG.to_le_bytes();
+                        if let Err(e) = NCryptSetProperty(
+                            NCRYPT_HANDLE(guard.hkey.0),
+                            NCRYPT_KEY_USAGE_PROPERTY,
+                            &usage_sign,
+                            NCRYPT_SILENT_FLAG,
+                        ) {
+                            if !hardware_backed {
+                                return Err(DpopError::ProviderError(format!(
+                                    "SetProperty(KeyUsage, {provider}): {e}"
+                                )));
+                            }
+                        }
+                        NCryptFinalizeKey(guard.hkey, NCRYPT_SILENT_FLAG).map_err(|e| {
+                            DpopError::ProviderError(format!("FinalizeKey({provider}): {e}"))
+                        })?;
+                    }
+                    Err(create_err) if (create_err.code().0 as u32) == NTE_EXISTS => {
+                        NCryptOpenKey(
+                            guard.hprov,
+                            &mut guard.hkey,
+                            PCWSTR(key_w.as_ptr()),
+                            CERT_KEY_SPEC(0),
+                            NCRYPT_SILENT_FLAG,
+                        )
+                        .map_err(|e| {
+                            DpopError::ProviderError(format!("ReOpenKey({provider}): {e}"))
+                        })?;
+                    }
+                    Err(create_err) => {
+                        return Err(DpopError::ProviderError(format!(
+                            "CreatePersistedKey({provider}): {create_err}"
+                        )));
+                    }
+                }
             }
 
             let mut blob_len = 0u32;
@@ -282,6 +427,7 @@ impl DeviceIdentityKey {
             .map_err(|e| DpopError::SignError(format!("{}: {e}", self.provider_name)))?;
 
             sig.truncate(sig_len as usize);
+            normalize_p256_low_s(&mut sig);
 
             Ok(DpopProofHeader {
                 jwk: self.public_jwk.clone(),

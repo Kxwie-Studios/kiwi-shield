@@ -41,6 +41,8 @@ impl IntegrityWatchdog {
         let last_beat = Arc::new(AtomicU64::new(0));
         let initial_chain_seed =
             u64::from_le_bytes(expected_pe_hash[0..8].try_into().unwrap_or([0; 8]));
+        let mut chain_key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut chain_key);
         let chain = Arc::new(AtomicU64::new(initial_chain_seed));
         let latest_snapshot = Arc::new(RwLock::new(initial_snapshot));
 
@@ -120,7 +122,7 @@ impl IntegrityWatchdog {
                     b_clone.store(elapsed_ms, Ordering::Release);
 
                     let prev = c_clone.load(Ordering::Relaxed);
-                    let mut bh = blake3::Hasher::new();
+                    let mut bh = blake3::Hasher::new_keyed(&chain_key);
                     bh.update(&prev.to_le_bytes());
                     bh.update(&beat_hash_seed.to_le_bytes());
                     bh.update(&beat_no.to_le_bytes());
@@ -185,10 +187,51 @@ impl IntegrityWatchdog {
         self.heartbeat_chain.load(Ordering::Acquire)
     }
 
-    /// Detects `TerminateThread` in 0 ms (`is_finished()`) and `SuspendThread` in <= 1.5 s
-    /// via an active wake-ping — while preventing S0ix Modern Standby / Hibernate wake false positives!
+    pub fn is_frozen_fast(&self) -> bool {
+        match self.join_handle {
+            None => {
+                #[cfg(not(debug_assertions))]
+                self.latched_tamper_mask
+                    .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
+                return true;
+            }
+            Some(ref h) if h.is_finished() => {
+                #[cfg(not(debug_assertions))]
+                self.latched_tamper_mask
+                    .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
+                return true;
+            }
+            _ => {}
+        }
+
+        let last = self.last_beat_elapsed_ms.load(Ordering::Acquire);
+        let now = self.spawn_instant.elapsed().as_millis() as u64;
+        if now.saturating_sub(last) > 30_000 {
+            return true;
+        }
+
+        let beats = self.heartbeat_count.load(Ordering::Acquire);
+        beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed
+    }
+
+    pub fn ping_watchdog(&self, timeout: Duration) -> bool {
+        let before_beats = self.heartbeat_count.load(Ordering::Acquire);
+        let (ref lock, ref cvar) = *self.stop_signal;
+        {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_one();
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.heartbeat_count.load(Ordering::Acquire) > before_beats {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
     pub fn is_frozen(&self) -> bool {
-        // 1. Instant thread-death detection (spawn failure or TerminateThread)
         match self.join_handle {
             None => {
                 #[cfg(not(debug_assertions))]
@@ -208,17 +251,8 @@ impl IntegrityWatchdog {
         let last = self.last_beat_elapsed_ms.load(Ordering::Acquire);
         let now = self.spawn_instant.elapsed().as_millis() as u64;
         if now.saturating_sub(last) > 12_000 {
-            // Wake the watchdog condvar: if the PC just resumed from S0ix/Hibernate, the thread
-            // immediately wakes and advances `heartbeat_count`; if suspended via SuspendThread, it won't!
-            let before_beats = self.heartbeat_count.load(Ordering::Acquire);
-            let (_, ref cvar) = *self.stop_signal;
-            cvar.notify_one();
-            let deadline = Instant::now() + Duration::from_millis(1_500);
-            while Instant::now() < deadline {
-                if self.heartbeat_count.load(Ordering::Acquire) > before_beats {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            if self.ping_watchdog(Duration::from_millis(1_500)) {
+                return false;
             }
             #[cfg(not(debug_assertions))]
             self.latched_tamper_mask

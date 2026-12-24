@@ -50,7 +50,7 @@ pub fn check_active_monitors(enforce_in_debug: bool) -> MonitorGuardReport {
 }
 
 #[cfg(windows)]
-unsafe fn dynamic_load_library_w(name_w: *const u16) -> *mut core::ffi::c_void {
+unsafe fn dynamic_load_library_pinned_w(name_w: *const u16) -> *mut core::ffi::c_void {
     use core::ffi::c_void;
     type LoadLibraryWFn = unsafe extern "system" fn(*const u16) -> *mut c_void;
     let Some(raw) = crate::api_resolver::resolve_export_by_hash(
@@ -61,34 +61,6 @@ unsafe fn dynamic_load_library_w(name_w: *const u16) -> *mut core::ffi::c_void {
     };
     let f: LoadLibraryWFn = core::mem::transmute(raw);
     f(name_w)
-}
-
-#[cfg(windows)]
-unsafe fn dynamic_free_library(hmod: *mut core::ffi::c_void) {
-    use core::ffi::c_void;
-    if hmod.is_null() {
-        return;
-    }
-    type FreeLibraryFn = unsafe extern "system" fn(*mut c_void) -> i32;
-    if let Some(raw) = crate::api_resolver::resolve_export_by_hash(
-        crate::mod_hash!("kernel32.dll"),
-        crate::api_hash!("FreeLibrary"),
-    ) {
-        let f: FreeLibraryFn = core::mem::transmute(raw);
-        let _ = f(hmod);
-    }
-}
-
-#[cfg(windows)]
-struct DynamicLibGuard(*mut core::ffi::c_void);
-
-#[cfg(windows)]
-impl Drop for DynamicLibGuard {
-    fn drop(&mut self) {
-        unsafe {
-            dynamic_free_library(self.0);
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -205,10 +177,10 @@ fn scan_capture_windows(report: &mut MonitorGuardReport) {
         };
         let find_win: FindWindowWFn = core::mem::transmute(raw);
 
-        let c0 = kiwi_obf_macro::obf_wstr!("PROCMON_WINDOW_CLASS");
-        let c1 = kiwi_obf_macro::obf_wstr!("ProcessHacker");
-        let c2 = kiwi_obf_macro::obf_wstr!("Regshot");
-        let c3 = kiwi_obf_macro::obf_wstr!("SystemInformer");
+        let c0 = crate::obf_wstr!("PROCMON_WINDOW_CLASS");
+        let c1 = crate::obf_wstr!("ProcessHacker");
+        let c2 = crate::obf_wstr!("Regshot");
+        let c3 = crate::obf_wstr!("SystemInformer");
         let checks: [(&[u16], &str); 4] = [
             (&c0[..], "w0"),
             (&c1[..], "w1"),
@@ -251,42 +223,47 @@ fn scan_capture_drivers(report: &mut MonitorGuardReport) {
     let sfx_sys = crate::obf_str!(".sys");
 
     unsafe {
-        let mut loaded_psapi = core::ptr::null_mut();
-        let resolve_pair = || {
-            let e = crate::api_resolver::resolve_export_by_hash(
-                crate::mod_hash!("kernel32.dll"),
-                crate::api_hash!("K32EnumDeviceDrivers"),
-            )
-            .or_else(|| {
-                crate::api_resolver::resolve_export_by_hash(
-                    crate::mod_hash!("psapi.dll"),
-                    crate::api_hash!("EnumDeviceDrivers"),
+        static DRIVER_API_CACHE: std::sync::OnceLock<Option<(usize, usize)>> =
+            std::sync::OnceLock::new();
+        let cached = *DRIVER_API_CACHE.get_or_init(|| {
+            let resolve_pair = || {
+                let e = crate::api_resolver::resolve_export_by_hash(
+                    crate::mod_hash!("kernel32.dll"),
+                    crate::api_hash!("K32EnumDeviceDrivers"),
                 )
-            });
-            let g = crate::api_resolver::resolve_export_by_hash(
-                crate::mod_hash!("kernel32.dll"),
-                crate::api_hash!("K32GetDeviceDriverBaseNameW"),
-            )
-            .or_else(|| {
-                crate::api_resolver::resolve_export_by_hash(
-                    crate::mod_hash!("psapi.dll"),
-                    crate::api_hash!("GetDeviceDriverBaseNameW"),
+                .or_else(|| {
+                    crate::api_resolver::resolve_export_by_hash(
+                        crate::mod_hash!("psapi.dll"),
+                        crate::api_hash!("EnumDeviceDrivers"),
+                    )
+                });
+                let g = crate::api_resolver::resolve_export_by_hash(
+                    crate::mod_hash!("kernel32.dll"),
+                    crate::api_hash!("K32GetDeviceDriverBaseNameW"),
                 )
-            });
-            (e, g)
-        };
+                .or_else(|| {
+                    crate::api_resolver::resolve_export_by_hash(
+                        crate::mod_hash!("psapi.dll"),
+                        crate::api_hash!("GetDeviceDriverBaseNameW"),
+                    )
+                });
+                (e, g)
+            };
+            let (mut raw_enum, mut raw_name) = resolve_pair();
+            if raw_enum.is_none() || raw_name.is_none() {
+                let psapi_w = crate::obf_wstr!("psapi.dll");
+                let _ = dynamic_load_library_pinned_w(psapi_w.as_ptr());
+                let (e2, g2) = resolve_pair();
+                raw_enum = e2;
+                raw_name = g2;
+            }
+            match (raw_enum, raw_name) {
+                (Some(e), Some(g)) => Some((e as usize, g as usize)),
+                _ => None,
+            }
+        });
 
-        let (mut raw_enum, mut raw_name) = resolve_pair();
-        if raw_enum.is_none() || raw_name.is_none() {
-            let psapi_w = kiwi_obf_macro::obf_wstr!("psapi.dll");
-            loaded_psapi = dynamic_load_library_w(psapi_w.as_ptr());
-            let (e2, g2) = resolve_pair();
-            raw_enum = e2;
-            raw_name = g2;
-        }
-        let _lib_guard = DynamicLibGuard(loaded_psapi);
-
-        let (Some(raw_e), Some(raw_g)) = (raw_enum, raw_name) else {
+        let Some((raw_e, raw_g)) = cached else {
             return;
         };
         let enum_drivers: EnumDeviceDriversFn = core::mem::transmute(raw_e);
@@ -349,12 +326,12 @@ fn scan_capture_dos_devices(report: &mut MonitorGuardReport) {
         };
         let query_dos: QueryDosDeviceWFn = core::mem::transmute(raw);
 
-        let d0 = kiwi_obf_macro::obf_wstr!("ProcmonDebugLogger");
-        let d1 = kiwi_obf_macro::obf_wstr!("CEDRIVER73");
-        let d2 = kiwi_obf_macro::obf_wstr!("DBKProcList60");
-        let d3 = kiwi_obf_macro::obf_wstr!("TitanHide");
-        let d4 = kiwi_obf_macro::obf_wstr!("KProcessHacker3");
-        let d5 = kiwi_obf_macro::obf_wstr!("KSystemInformer");
+        let d0 = crate::obf_wstr!("ProcmonDebugLogger");
+        let d1 = crate::obf_wstr!("CEDRIVER73");
+        let d2 = crate::obf_wstr!("DBKProcList60");
+        let d3 = crate::obf_wstr!("TitanHide");
+        let d4 = crate::obf_wstr!("KProcessHacker3");
+        let d5 = crate::obf_wstr!("KSystemInformer");
 
         let symlinks: [(&[u16], &str); 6] = [
             (&d0[..], "dos0"),
@@ -368,7 +345,10 @@ fn scan_capture_dos_devices(report: &mut MonitorGuardReport) {
         let mut target_buf = [0u16; 260];
         for (sym_w, id) in symlinks {
             let written = query_dos(sym_w.as_ptr(), target_buf.as_mut_ptr(), target_buf.len() as u32);
-            if written > 0 {
+            let exists = written > 0
+                || windows::Win32::Foundation::GetLastError()
+                    == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+            if exists {
                 report.flags |= MONITOR_FLAG_DOS_DEVICE | MONITOR_FLAG_DRIVER;
                 let tag = format!("dev:{id}");
                 if !report.detected_tools.contains(&tag) {
@@ -445,21 +425,9 @@ fn scan_registry_etw_sessions(report: &mut MonitorGuardReport) {
     ];
 
     unsafe {
-        let mut loaded_adv = core::ptr::null_mut();
-        let mut raw_fn = crate::api_resolver::resolve_export_by_hash(
-            crate::mod_hash!("advapi32.dll"),
-            crate::api_hash!("QueryAllTracesW"),
-        )
-        .or_else(|| {
-            crate::api_resolver::resolve_export_by_hash(
-                crate::mod_hash!("sechost.dll"),
-                crate::api_hash!("QueryAllTracesW"),
-            )
-        });
-        if raw_fn.is_none() {
-            let adv_w = kiwi_obf_macro::obf_wstr!("advapi32.dll");
-            loaded_adv = dynamic_load_library_w(adv_w.as_ptr());
-            raw_fn = crate::api_resolver::resolve_export_by_hash(
+        static ETW_QUERY_CACHE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let raw_opt = *ETW_QUERY_CACHE.get_or_init(|| {
+            let mut f = crate::api_resolver::resolve_export_by_hash(
                 crate::mod_hash!("advapi32.dll"),
                 crate::api_hash!("QueryAllTracesW"),
             )
@@ -469,9 +437,23 @@ fn scan_registry_etw_sessions(report: &mut MonitorGuardReport) {
                     crate::api_hash!("QueryAllTracesW"),
                 )
             });
-        }
-        let _lib_guard = DynamicLibGuard(loaded_adv);
-        let Some(raw) = raw_fn else {
+            if f.is_none() {
+                let adv_w = crate::obf_wstr!("advapi32.dll");
+                let _ = dynamic_load_library_pinned_w(adv_w.as_ptr());
+                f = crate::api_resolver::resolve_export_by_hash(
+                    crate::mod_hash!("advapi32.dll"),
+                    crate::api_hash!("QueryAllTracesW"),
+                )
+                .or_else(|| {
+                    crate::api_resolver::resolve_export_by_hash(
+                        crate::mod_hash!("sechost.dll"),
+                        crate::api_hash!("QueryAllTracesW"),
+                    )
+                });
+            }
+            f.map(|p| p as usize)
+        });
+        let Some(raw) = raw_opt else {
             return;
         };
         let query_all: QueryAllTracesWFn = core::mem::transmute(raw);
@@ -552,11 +534,11 @@ fn scan_local_mitm_proxy_soft(report: &mut MonitorGuardReport) {
         REG_DWORD, REG_SZ, REG_VALUE_TYPE,
     };
 
-    let subkey_w = kiwi_obf_macro::obf_wstr!(
+    let subkey_w = crate::obf_wstr!(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
     );
-    let enable_w = kiwi_obf_macro::obf_wstr!("ProxyEnable");
-    let server_w = kiwi_obf_macro::obf_wstr!("ProxyServer");
+    let enable_w = crate::obf_wstr!("ProxyEnable");
+    let server_w = crate::obf_wstr!("ProxyServer");
 
     unsafe {
         let mut hkey = HKEY::default();

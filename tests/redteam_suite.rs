@@ -5,11 +5,16 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use kiwi_shield::envelope::{
-    canonical_transcript, EphemeralSessionKey, EnvelopeError, SignedJitEnvelope, ENVELOPE_HKDF_INFO,
+    canonical_transcript, EphemeralSessionKey, EnvelopeError, SignedJitEnvelope,
+    ENVELOPE_HKDF_INFO, ENVELOPE_HKDF_INFO_V2,
+};
+use kiwi_shield::pe_integrity::{
+    parse_embedded_trailer_v2, SignedIntegrityTrailerV2, TRAILER_V2_MAGIC,
 };
 use kiwi_shield::pe_vault::{
     open_vault_blob, seal_vault_blob, shannon_entropy, VaultError, VAULT_HEADER_LEN,
 };
+use kiwi_shield::tpm_dpop::verify_dpop_proof;
 use kiwi_shield::{
     verify_action_lease, verify_ed25519_jwt, ShieldRuntime, SignedActionLease,
 };
@@ -439,4 +444,188 @@ fn attack_7_storage_key_stable_across_builds_and_no_plaintext_re_strings() {
     let sk = SigningKey::generate(&mut OsRng);
     let pk = sk.verifying_key().to_bytes();
     assert!(!verify_action_lease(&lease, &pk, "p", "", "deadbeef", 110));
+}
+
+#[test]
+fn attack_8_jwt_rejects_crit_duplicate_keys_and_future_nbf() {
+    let sk = SigningKey::generate(&mut OsRng);
+    let pk = sk.verifying_key().to_bytes();
+    let now = 1_760_000_000u64;
+    let iss = "api.service.local";
+    let aud = "client-apps";
+
+    let sign_tok = |hdr_json: &str, pay_json: &str| -> String {
+        let h = URL_SAFE_NO_PAD.encode(hdr_json.as_bytes());
+        let p = URL_SAFE_NO_PAD.encode(pay_json.as_bytes());
+        let sig = sk.sign(format!("{h}.{p}").as_bytes());
+        format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    };
+
+    let ok_hdr = r#"{"alg":"EdDSA","typ":"JWT"}"#;
+    let ok_pay = format!(
+        r#"{{"iss":"{iss}","aud":"{aud}","sub":"u1","email":"u@x.gg","role":"user","tier":"pro","exp":{},"nbf":{}}}"#,
+        now + 900,
+        now
+    );
+    assert!(verify_ed25519_jwt(&sign_tok(ok_hdr, &ok_pay), &pk, iss, aud, now).is_some());
+
+    let crit_hdr = r#"{"alg":"EdDSA","typ":"JWT","crit":["b64"]}"#;
+    assert!(verify_ed25519_jwt(&sign_tok(crit_hdr, &ok_pay), &pk, iss, aud, now).is_none());
+
+    let dup_pay = format!(
+        r#"{{"iss":"{iss}","aud":"{aud}","sub":"u1","email":"u@x.gg","role":"user","role":"admin","tier":"pro","exp":{}}}"#,
+        now + 900
+    );
+    assert!(verify_ed25519_jwt(&sign_tok(ok_hdr, &dup_pay), &pk, iss, aud, now).is_none());
+
+    let future_nbf_pay = format!(
+        r#"{{"iss":"{iss}","aud":"{aud}","sub":"u1","email":"u@x.gg","role":"user","tier":"pro","exp":{},"nbf":{}}}"#,
+        now + 900,
+        now + 300
+    );
+    assert!(verify_ed25519_jwt(&sign_tok(ok_hdr, &future_nbf_pay), &pk, iss, aud, now).is_none());
+}
+
+#[test]
+fn attack_9_v2_envelope_silent_aead_failure_and_v2_attest_mac() {
+    let rt = ShieldRuntime::initialize(None);
+    let now = 1_760_000_000i64;
+    let session_nonce = 0x55AA_9911u64;
+
+    let clean_proof = rt
+        .attest_execution(1, 1, now as u64, (now + 900) as u64, session_nonce)
+        .unwrap();
+    let bad_proof = rt
+        .attest_execution(0, 1, now as u64, (now + 900) as u64, session_nonce)
+        .unwrap();
+    assert!(clean_proof.is_clean());
+    assert!(!bad_proof.is_clean());
+
+    let server_ed = SigningKey::generate(&mut OsRng);
+    let server_x = X25519Secret::random_from_rng(OsRng);
+    let server_x_pub = X25519Public::from(&server_x);
+    let client_sess = EphemeralSessionKey::generate();
+    let client_x_pub: [u8; 32] = B64
+        .decode(&client_sess.public_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let shared = server_x.diffie_hellman(&X25519Public::from(client_x_pub));
+
+    let nonce = [11u8; 12];
+    let wm = "wm_v2_session_42".to_string();
+    let cid = "ch_v2_99";
+    let cnonce = "01020304aabbccdd";
+    let server_pub_b64 = B64.encode(server_x_pub.as_bytes());
+
+    let hk = Hkdf::<Sha256>::new(Some(&nonce), shared.as_bytes());
+    let mut key = [0u8; 32];
+    let info = format!(
+        "{ENVELOPE_HKDF_INFO_V2}|{}|{}|{}|{}|{}",
+        client_sess.public_b64, server_pub_b64, wm, cid, cnonce
+    );
+    hk.expand(info.as_bytes(), &mut key).unwrap();
+
+    let cipher = ChaCha20Poly1305::new(&key.into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: br#"{"v":2,"ok":true}"#,
+                aad: wm.as_bytes(),
+            },
+        )
+        .unwrap();
+
+    let mut env = SignedJitEnvelope {
+        version: 2,
+        issued_at: now,
+        ttl_secs: 120,
+        watermark_id: wm,
+        server_ephemeral_pub_b64: server_pub_b64,
+        nonce_b64: B64.encode(nonce),
+        ciphertext_b64: B64.encode(ct),
+        ed25519_sig_b64: String::new(),
+        challenge_id: Some(cid.into()),
+    };
+    env.ed25519_sig_b64 = B64.encode(server_ed.sign(&canonical_transcript(&env)).to_bytes());
+
+    let prog_digest = rt.policy_program_digest();
+    let ctx = rt.build_execution_context(session_nonce);
+    let plain = client_sess
+        .unwrap_envelope_v2_bound(
+            &env,
+            server_ed.verifying_key().as_bytes(),
+            &clean_proof,
+            &prog_digest,
+            &ctx,
+            now + 5,
+            Some(cid),
+            Some(cnonce),
+        )
+        .unwrap();
+    assert_eq!(&plain[..], br#"{"v":2,"ok":true}"#);
+
+    // Poisoned proof must fail uniformly as DecryptionFailed (no UntrustedExecutionContext oracle).
+    assert!(matches!(
+        client_sess.unwrap_envelope_v2_bound(
+            &env,
+            server_ed.verifying_key().as_bytes(),
+            &bad_proof,
+            &prog_digest,
+            &ctx,
+            now + 5,
+            Some(cid),
+            Some(cnonce),
+        ),
+        Err(EnvelopeError::DecryptionFailed)
+    ));
+
+    let mac_v2_ok = rt.compute_vm_attest_mac_v2_bound(&clean_proof, cid, cnonce, "usr_1", session_nonce);
+    let mac_v2_bad = rt.compute_vm_attest_mac_v2_bound(&bad_proof, cid, cnonce, "usr_1", session_nonce);
+    let mac_v2_nonce = rt.compute_vm_attest_mac_v2_bound(&clean_proof, cid, cnonce, "usr_1", session_nonce ^ 1);
+    assert_eq!(mac_v2_ok.len(), 64);
+    assert_ne!(mac_v2_ok, mac_v2_bad);
+    assert_ne!(mac_v2_ok, mac_v2_nonce);
+}
+
+#[test]
+fn attack_10_dpop_p256_signature_verifies_and_trailer_v2_roundtrips() {
+    let rt = ShieldRuntime::initialize(None);
+    let hdr = rt.client_integrity_header();
+    let proof = rt
+        .sign_dpop_with_integrity("POST", "/api/v1/attest", b"{\"x\":1}", Some(&hdr))
+        .expect("dpop signature");
+    assert!(verify_dpop_proof(
+        &proof,
+        "POST",
+        "/api/v1/attest",
+        b"{\"x\":1}",
+        Some(&hdr)
+    ));
+    assert!(!verify_dpop_proof(
+        &proof,
+        "POST",
+        "/api/v1/attest",
+        b"{\"x\":2}",
+        Some(&hdr)
+    ));
+
+    let mut pe = vec![0u8; 512];
+    let tr2 = SignedIntegrityTrailerV2 {
+        magic: *TRAILER_V2_MAGIC,
+        expected_text_blake3: [0x11; 32],
+        text_size: 4096,
+        expected_rdata_blake3: [0x22; 32],
+        rdata_size: 2048,
+        expected_structural_blake3: [0x44; 32],
+        build_flags: 0x09,
+        ed25519_sig: [0x55; 64],
+    };
+    let pos = pe.len();
+    pe.extend_from_slice(&tr2.canonical_payload());
+    pe.extend_from_slice(&tr2.ed25519_sig);
+    let (parsed, found_pos) = parse_embedded_trailer_v2(&pe).expect("v2 trailer");
+    assert_eq!(found_pos, pos);
+    assert_eq!(parsed.expected_structural_blake3, [0x44; 32]);
 }

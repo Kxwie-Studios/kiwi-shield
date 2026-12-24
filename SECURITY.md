@@ -4,12 +4,12 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.1.x` | Yes |
-| `< 1.1.0` | No |
+| `1.3.x` | Yes |
+| `< 1.3.0` | No |
 
 ## Deployment Requirements
 
-Production releases compiled with `kiwi-shield` must configure private, high-entropy build secrets in CI and never commit them to source control:
+Production releases compiled with `kiwi-shield` must configure private, high-entropy build secrets in CI (`KIWI_SHIELD_REQUIRE_SECRET=1`, `KIWI_VM_REQUIRE_SECRET=1`) and never commit them to source control:
 
 - `KIWI_SHIELD_BUILD_SECRET`
 - `KIWI_VM_BUILD_SECRET`

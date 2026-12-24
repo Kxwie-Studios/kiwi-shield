@@ -260,48 +260,283 @@ pub fn probe_re_soft_telemetry() -> u64 {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -> bool {
-    let mut p = addr as *const u8;
-    // Follow a single in-module near E9 thunk (MSVC incremental/ILT stub) before inspecting body
-    if *p == 0xE9 && own_end > own_start {
-        let rel = i32::from_le_bytes([*p.add(1), *p.add(2), *p.add(3), *p.add(4)]) as isize;
-        let target = addr.wrapping_add(5).wrapping_add_signed(rel);
-        if target < own_start || target >= own_end {
-            return true;
+fn x64_modrm_len(b: &[u8]) -> Option<usize> {
+    let m = *b.first()?;
+    let mod_bits = m >> 6;
+    let rm = m & 7;
+    if mod_bits == 3 {
+        return Some(1);
+    }
+    let has_sib = rm == 4;
+    let sib_base = if has_sib { *b.get(1)? & 7 } else { 0 };
+    let base_len = 1 + usize::from(has_sib);
+    let disp_len = match mod_bits {
+        0 => {
+            if rm == 5 || (has_sib && sib_base == 5) {
+                4
+            } else {
+                0
+            }
         }
-        p = target as *const u8;
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    let total = base_len + disp_len;
+    (b.len() >= total).then_some(total)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn x64_insn_len(b: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut has_66 = false;
+    let mut has_rex_w = false;
+
+    while i < b.len() {
+        match b[i] {
+            0x66 => {
+                has_66 = true;
+                i += 1;
+            }
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x67 | 0xF0 | 0xF2 | 0xF3 => {
+                i += 1;
+            }
+            _ => break,
+        }
     }
 
-    let b0 = *p;
-    let b1 = *p.add(1);
-    let b2 = *p.add(2);
-    // Entry-level hook/trampoline/breakpoint signatures
-    if b0 == 0xCC
-        || (b0 == 0xCD && b1 == 0x03)
-        || (b0 == 0x0F && b1 == 0x0B)
-        || (b0 == 0xFF && b1 == 0x25)
-        || (b0 == 0x48 && b1 == 0xB8)
-        || (b0 == 0x49 && b1 == 0xBA)
-        || (b0 == 0x50 && b1 == 0x48 && b2 == 0xB8)
+    if i < b.len() {
+        match b[i] {
+            0xC5 => {
+                let op_idx = i + 2;
+                let _op = *b.get(op_idx)?;
+                let mlen = x64_modrm_len(&b[op_idx + 1..])?;
+                let total = op_idx + 1 + mlen;
+                return (total <= b.len()).then_some(total);
+            }
+            0xC4 => {
+                let map = *b.get(i + 1)? & 0x1F;
+                let op_idx = i + 3;
+                let _op = *b.get(op_idx)?;
+                let mlen = x64_modrm_len(&b[op_idx + 1..])?;
+                let total = op_idx + 1 + mlen + usize::from(map == 3);
+                return (total <= b.len()).then_some(total);
+            }
+            0x62 => {
+                let map = *b.get(i + 1)? & 0x03;
+                let op_idx = i + 4;
+                let _op = *b.get(op_idx)?;
+                let mlen = x64_modrm_len(&b[op_idx + 1..])?;
+                let total = op_idx + 1 + mlen + usize::from(map == 3);
+                return (total <= b.len()).then_some(total);
+            }
+            _ => {}
+        }
+    }
+
+    if i < b.len() && (0x40..=0x4F).contains(&b[i]) {
+        has_rex_w = (b[i] & 0x08) != 0;
+        i += 1;
+    }
+
+    let op = *b.get(i)?;
+    i += 1;
+
+    let body = match op {
+        0x50..=0x5F | 0x90 | 0x99 | 0xC3 | 0xC9 | 0xCC => 0,
+        0x6A | 0x70..=0x7F | 0xB0..=0xB7 | 0xCD | 0xEB => 1,
+        0xC2 => 2,
+        0x68 | 0xE8 | 0xE9 => {
+            if has_66 {
+                2
+            } else {
+                4
+            }
+        }
+        0xB8..=0xBF => {
+            if has_rex_w {
+                8
+            } else if has_66 {
+                2
+            } else {
+                4
+            }
+        }
+        0x00..=0x03
+        | 0x08..=0x0B
+        | 0x10..=0x13
+        | 0x18..=0x1B
+        | 0x20..=0x23
+        | 0x28..=0x2B
+        | 0x30..=0x33
+        | 0x38..=0x3B
+        | 0x63
+        | 0x84..=0x8B
+        | 0x8D
+        | 0x8F
+        | 0xD0..=0xD3
+        | 0xFE
+        | 0xFF => x64_modrm_len(&b[i..])?,
+        0x6B | 0x80 | 0x82 | 0x83 | 0xC0 | 0xC1 | 0xC6 => x64_modrm_len(&b[i..])? + 1,
+        0x69 | 0x81 | 0xC7 => x64_modrm_len(&b[i..])? + if has_66 { 2 } else { 4 },
+        0xF6 => {
+            let reg = (*b.get(i)? >> 3) & 7;
+            x64_modrm_len(&b[i..])? + usize::from(reg <= 1)
+        }
+        0xF7 => {
+            let reg = (*b.get(i)? >> 3) & 7;
+            let imm = if reg <= 1 {
+                if has_66 { 2 } else { 4 }
+            } else {
+                0
+            };
+            x64_modrm_len(&b[i..])? + imm
+        }
+        0x0F => {
+            let op2 = *b.get(i)?;
+            i += 1;
+            match op2 {
+                0x0B | 0x31 | 0xC8..=0xCF => 0,
+                0x80..=0x8F => 4,
+                0x38 => {
+                    let _op3 = *b.get(i)?;
+                    i += 1;
+                    x64_modrm_len(&b[i..])?
+                }
+                0x3A => {
+                    let _op3 = *b.get(i)?;
+                    i += 1;
+                    x64_modrm_len(&b[i..])? + 1
+                }
+                0x10..=0x17
+                | 0x1E
+                | 0x1F
+                | 0x28..=0x2F
+                | 0x40..=0x4F
+                | 0x57
+                | 0x6E
+                | 0x6F
+                | 0x7E
+                | 0x7F
+                | 0x90..=0x9F
+                | 0xAF
+                | 0xB6
+                | 0xB7
+                | 0xBC
+                | 0xBD
+                | 0xBE
+                | 0xBF
+                | 0xEF => x64_modrm_len(&b[i..])?,
+                0xBA => x64_modrm_len(&b[i..])? + 1,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    let total = i + body;
+    (total <= b.len()).then_some(total)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn is_x64_trampoline_at(w: &[u8], pos: usize) -> bool {
+    if pos + 11 < w.len() && w[pos] == 0x48 {
+        if w[pos + 1] == 0xB8 && w[pos + 10] == 0xFF && (w[pos + 11] == 0xE0 || w[pos + 11] == 0xD0) {
+            return true;
+        }
+        if w[pos + 1] == 0xB9 && w[pos + 10] == 0xFF && (w[pos + 11] == 0xE1 || w[pos + 11] == 0xD1) {
+            return true;
+        }
+    }
+    if pos + 12 < w.len() && w[pos] == 0x49 && w[pos + 10] == 0x41 && w[pos + 11] == 0xFF {
+        if w[pos + 1] == 0xBA && (w[pos + 12] == 0xE2 || w[pos + 12] == 0xD2) {
+            return true;
+        }
+        if w[pos + 1] == 0xBB && (w[pos + 12] == 0xE3 || w[pos + 12] == 0xD3) {
+            return true;
+        }
+    }
+    if pos + 12 < w.len()
+        && w[pos] == 0x50
+        && w[pos + 1] == 0x48
+        && w[pos + 2] == 0xB8
+        && w[pos + 11] == 0xFF
+        && (w[pos + 12] == 0xE0 || w[pos + 12] == 0xD0)
     {
         return true;
     }
-    // Check out-of-module E9 at resolved body entry too
-    if b0 == 0xE9 && own_end > own_start {
-        let rel = i32::from_le_bytes([*p.add(1), *p.add(2), *p.add(3), *p.add(4)]) as isize;
-        let target = (p as usize).wrapping_add(5).wrapping_add_signed(rel);
-        if target < own_start || target >= own_end {
+    false
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -> bool {
+    if own_end <= own_start || addr < own_start || addr.saturating_add(5) > own_end {
+        return true;
+    }
+    let mut target = addr;
+    let head = core::slice::from_raw_parts(addr as *const u8, 5);
+    if head[0] == 0xE9 {
+        let rel = i32::from_le_bytes([head[1], head[2], head[3], head[4]]) as isize;
+        let resolved = addr.wrapping_add(5).wrapping_add_signed(rel);
+        if resolved < own_start || resolved >= own_end {
+            return true;
+        }
+        target = resolved;
+    }
+
+    let win_len = (own_end - target).min(32);
+    if win_len < 2 {
+        return true;
+    }
+    let w = core::slice::from_raw_parts(target as *const u8, win_len);
+
+    if w[0] == 0xCC || w[0] == 0xC3 || (w[0] == 0xFF && w[1] == 0x25) {
+        return true;
+    }
+    if w[0] == 0xE9 && win_len >= 5 {
+        let rel = i32::from_le_bytes([w[1], w[2], w[3], w[4]]) as isize;
+        let dst = target.wrapping_add(5).wrapping_add_signed(rel);
+        if dst < own_start || dst >= own_end {
             return true;
         }
     }
-    // Scan first 16 bytes for injected INT3 / RIP-relative indirect jmp detour before RET
-    for off in 1..16usize {
-        let cur = *p.add(off);
-        if cur == 0xC3 {
+
+    let mut pos = 0usize;
+    while pos < win_len {
+        let b0 = w[pos];
+        if b0 == 0xCC
+            || (pos + 1 < win_len && b0 == 0xCD && w[pos + 1] == 0x03)
+            || (pos + 1 < win_len && b0 == 0x0F && w[pos + 1] == 0x0B)
+            || (pos + 1 < win_len && b0 == 0xFF && w[pos + 1] == 0x25)
+            || is_x64_trampoline_at(w, pos)
+            || (pos + 5 < win_len && b0 == 0x68 && w[pos + 5] == 0xC3)
+        {
+            return true;
+        }
+        if b0 == 0xC3 || b0 == 0xC2 || b0 == 0xEB {
             break;
         }
-        if cur == 0xCC {
-            return true;
+        if b0 == 0xE9 {
+            if pos + 4 < win_len {
+                let rel = i32::from_le_bytes([w[pos + 1], w[pos + 2], w[pos + 3], w[pos + 4]])
+                    as isize;
+                let dst = target.wrapping_add(pos).wrapping_add(5).wrapping_add_signed(rel);
+                if dst < own_start || dst >= own_end {
+                    return true;
+                }
+            }
+            break;
+        }
+        match x64_insn_len(&w[pos..]) {
+            Some(n) if n > 0 && pos + n <= win_len => pos += n,
+            _ => {
+                for j in pos..win_len {
+                    if is_x64_trampoline_at(w, j) {
+                        return true;
+                    }
+                }
+                break;
+            }
         }
     }
     false

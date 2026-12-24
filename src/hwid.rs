@@ -210,10 +210,10 @@ fn read_machine_guid() -> String {
         KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
     };
 
-    let mut subkey = kiwi_obf_macro::obf_wstr!("SOFTWARE\\Microsoft\\Cryptography");
-    let mut valname = kiwi_obf_macro::obf_wstr!("MachineGuid");
+    let subkey = crate::obf_wstr!("SOFTWARE\\Microsoft\\Cryptography");
+    let valname = crate::obf_wstr!("MachineGuid");
 
-    let result = unsafe {
+    unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
@@ -224,8 +224,6 @@ fn read_machine_guid() -> String {
         )
         .is_err()
         {
-            subkey.zeroize();
-            valname.zeroize();
             return "unknown-mguid".into();
         }
         let mut buf = [0u16; 128];
@@ -250,10 +248,7 @@ fn read_machine_guid() -> String {
         };
         buf.zeroize();
         out
-    };
-    subkey.zeroize();
-    valname.zeroize();
-    result
+    }
 }
 
 /// Derives the OS system volume serial directly via `GetSystemWindowsDirectoryW`
@@ -321,6 +316,15 @@ fn read_cpuid_signature() -> (String, String) {
             brand
         },
     )
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+fn read_cpuid_signature() -> (String, String) {
+    let id = std::env::var("PROCESSOR_IDENTIFIER")
+        .unwrap_or_else(|_| "Windows-NonX64".into());
+    let rev = std::env::var("PROCESSOR_REVISION").unwrap_or_default();
+    let sig = format!("{id}-{rev}");
+    (sig, id)
 }
 
 #[cfg(not(windows))]

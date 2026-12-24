@@ -139,6 +139,20 @@ macro_rules! obf_bytes {
     }};
 }
 
+#[macro_export]
+macro_rules! obf_wstr {
+    ($lit:literal) => {{
+        ::zeroize::Zeroizing::new(::kiwi_obf_macro::obf_wstr!($lit))
+    }};
+}
+
+#[macro_export]
+macro_rules! obf_cstr {
+    ($lit:literal) => {{
+        ::zeroize::Zeroizing::new(::kiwi_obf_macro::obf_cstr!($lit))
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

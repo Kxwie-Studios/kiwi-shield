@@ -43,7 +43,9 @@ pub struct PeDiskSectionHashes {
 }
 
 pub const TRAILER_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_MAGIC;
+pub const TRAILER_V2_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_V2_MAGIC;
 pub const TRAILER_WIRE_LEN: usize = 8 + 32 + 4 + 32 + 4 + 4 + 64;
+pub const TRAILER_V2_WIRE_LEN: usize = 8 + 32 + 4 + 32 + 4 + 32 + 4 + 64;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SignedIntegrityTrailer {
@@ -54,6 +56,32 @@ pub struct SignedIntegrityTrailer {
     pub rdata_size: u32,
     pub build_flags: u32,
     pub ed25519_sig: [u8; 64],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SignedIntegrityTrailerV2 {
+    pub magic: [u8; 8],
+    pub expected_text_blake3: [u8; 32],
+    pub text_size: u32,
+    pub expected_rdata_blake3: [u8; 32],
+    pub rdata_size: u32,
+    pub expected_structural_blake3: [u8; 32],
+    pub build_flags: u32,
+    pub ed25519_sig: [u8; 64],
+}
+
+impl SignedIntegrityTrailerV2 {
+    pub fn canonical_payload(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(116);
+        msg.extend_from_slice(&self.magic);
+        msg.extend_from_slice(&self.expected_text_blake3);
+        msg.extend_from_slice(&self.text_size.to_le_bytes());
+        msg.extend_from_slice(&self.expected_rdata_blake3);
+        msg.extend_from_slice(&self.rdata_size.to_le_bytes());
+        msg.extend_from_slice(&self.expected_structural_blake3);
+        msg.extend_from_slice(&self.build_flags.to_le_bytes());
+        msg
+    }
 }
 
 impl SignedIntegrityTrailer {
@@ -347,8 +375,14 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
     }
     if is_pe32_plus && lc_rva != 0 && lc_size >= 128 {
         if let Some(lc_off) = rva_to_file_off(&sections, lc_rva) {
-            for field_off in [112usize, 120usize] {
-                if lc_off + field_off + 8 <= pe.len() {
+            let lc_struct_sz = if lc_off + 4 <= pe.len() {
+                u32::from_le_bytes(pe[lc_off..lc_off + 4].try_into().unwrap()) as usize
+            } else {
+                0
+            };
+            let lc_avail = (lc_size as usize).min(lc_struct_sz);
+            for field_off in [112usize, 120usize, 280usize, 288usize, 296usize] {
+                if field_off + 8 <= lc_avail && lc_off + field_off + 8 <= pe.len() {
                     let va = u64::from_le_bytes(
                         pe[lc_off + field_off..lc_off + field_off + 8]
                             .try_into()
@@ -492,6 +526,9 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             u16::from_le_bytes(core::ptr::read_unaligned(nt.add(6) as *const [u8; 2])) as usize;
         let opt_hdr_size =
             u16::from_le_bytes(core::ptr::read_unaligned(nt.add(20) as *const [u8; 2])) as usize;
+        if num_sections > 96 || opt_hdr_size < 120 {
+            return Err(IntegrityError::InvalidPeHeader);
+        }
         let opt = nt.add(24);
         let magic = u16::from_le_bytes(core::ptr::read_unaligned(opt as *const [u8; 2]));
         let is_pe32_plus = magic == 0x20B;
@@ -499,18 +536,26 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             u32::from_le_bytes(core::ptr::read_unaligned(opt.add(16) as *const [u8; 4]));
         let size_of_image =
             u32::from_le_bytes(core::ptr::read_unaligned(opt.add(56) as *const [u8; 4])) as usize;
+        let sec_table_off = e_lfanew.saturating_add(24).saturating_add(opt_hdr_size);
+        if size_of_image < 0x200
+            || sec_table_off.saturating_add(num_sections.saturating_mul(40)) > size_of_image
+        {
+            return Err(IntegrityError::InvalidPeHeader);
+        }
         let dll_chars =
             u16::from_le_bytes(core::ptr::read_unaligned(opt.add(70) as *const [u8; 2]));
         let live_base = base as usize as u64;
         let own_start = base as usize;
         let own_end = own_start.saturating_add(size_of_image);
 
-        let dd_base = opt.add(if is_pe32_plus { 112 } else { 96 });
-        let num_dd =
-            u32::from_le_bytes(core::ptr::read_unaligned(dd_base.sub(4) as *const [u8; 4]))
-                as usize;
+        let dd_off_in_opt = if is_pe32_plus { 112 } else { 96 };
+        let dd_base = opt.add(dd_off_in_opt);
+        let num_dd = (u32::from_le_bytes(core::ptr::read_unaligned(
+            dd_base.sub(4) as *const [u8; 4],
+        )) as usize)
+            .min(16);
         let read_dd = |idx: usize| -> (u32, u32) {
-            if idx < num_dd {
+            if idx < num_dd && dd_off_in_opt + (idx + 1) * 8 <= opt_hdr_size {
                 let rva = u32::from_le_bytes(core::ptr::read_unaligned(
                     dd_base.add(idx * 8) as *const [u8; 4],
                 ));
@@ -534,18 +579,21 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             && reloc_size >= 8
             && (reloc_rva as usize).saturating_add(reloc_size as usize) <= size_of_image
         {
+            let reloc_ptr = base.add(reloc_rva as usize);
             let mut mbi = MEMORY_BASIC_INFORMATION::default();
             let q = VirtualQuery(
-                Some(base.add(reloc_rva as usize).cast()),
+                Some(reloc_ptr.cast()),
                 &mut mbi,
                 core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             );
+            let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            let rem_in_region = region_end.saturating_sub(reloc_ptr as usize);
             if q > 0
                 && mbi.State == MEM_COMMIT
                 && (mbi.Protect.0 & 0xFF) != PAGE_NOACCESS.0
-                && mbi.RegionSize >= reloc_size as usize
+                && rem_in_region >= reloc_size as usize
             {
-                core::slice::from_raw_parts(base.add(reloc_rva as usize), reloc_size as usize)
+                core::slice::from_raw_parts(reloc_ptr, reloc_size as usize)
             } else {
                 &[]
             }
@@ -595,7 +643,15 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             && (lc_rva as usize).saturating_add(128) <= size_of_image
         {
             let lc_ptr = base.add(lc_rva as usize);
-            for field_off in [112usize, 120usize] {
+            let lc_struct_sz =
+                u32::from_le_bytes(core::ptr::read_unaligned(lc_ptr as *const [u8; 4])) as usize;
+            let lc_avail = (lc_size as usize)
+                .min(lc_struct_sz)
+                .min(size_of_image.saturating_sub(lc_rva as usize));
+            for field_off in [112usize, 120usize, 280usize, 288usize, 296usize] {
+                if field_off + 8 > lc_avail {
+                    continue;
+                }
                 let va = u64::from_le_bytes(core::ptr::read_unaligned(
                     lc_ptr.add(field_off) as *const [u8; 8],
                 ));
@@ -897,16 +953,33 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
                 let desc = base.add(delay_rva + d * 32);
                 let attrs =
                     u32::from_le_bytes(core::ptr::read_unaligned(desc as *const [u8; 4]));
+                let dll_name_rva =
+                    u32::from_le_bytes(core::ptr::read_unaligned(desc.add(4) as *const [u8; 4]))
+                        as usize;
                 let iat_rva =
                     u32::from_le_bytes(core::ptr::read_unaligned(desc.add(12) as *const [u8; 4]))
                         as usize;
                 if attrs == 0 && iat_rva == 0 {
                     break;
                 }
-                // RVA-based delay descriptors have bit 0 (dlattrRva) set
                 if (attrs & 1) == 0 || iat_rva == 0 || iat_rva >= size_of_image {
                     continue;
                 }
+                let is_sec_dll = if dll_name_rva != 0 && dll_name_rva < size_of_image {
+                    let nptr = base.add(dll_name_rva);
+                    let max_n = (size_of_image - dll_name_rva).min(128);
+                    let mut nlen = 0usize;
+                    while nlen < max_n && *nptr.add(nlen) != 0 {
+                        nlen += 1;
+                    }
+                    let mod_h = crate::api_resolver::hash_module_name(
+                        core::slice::from_raw_parts(nptr, nlen),
+                        salt,
+                    );
+                    SECURITY_DLL_HASHES.contains(&mod_h)
+                } else {
+                    false
+                };
                 let max_t = ((size_of_image - iat_rva) / 8).min(2048);
                 let thunk_ptr = base.add(iat_rva) as *const usize;
                 for j in 0..max_t {
@@ -914,11 +987,10 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
                     if fn_addr == 0 {
                         break;
                     }
-                    // Unresolved delay thunks point inside own image stub; resolved ones point to DLL
                     if fn_addr >= own_start && fn_addr < own_end {
                         continue;
                     }
-                    if !check_iat_thunk_address(fn_addr, false, &trusted_sys) {
+                    if !check_iat_thunk_address(fn_addr, is_sec_dll, &trusted_sys) {
                         suspects = suspects.saturating_add(1);
                     }
                 }
@@ -1114,27 +1186,34 @@ fn load_clean_ntdll_stubs() -> Vec<NtdllStubRec> {
     pairs
 }
 
-/// Returns `(tier1_antidebug_mismatches, total_mismatches)` across full 24-byte ntdll syscall stubs.
 #[cfg(windows)]
 #[kiwi_obf_macro::kiwi_obf]
 pub fn verify_ntdll_syscall_stubs_tiered() -> (u32, u32) {
-    let stubs = load_clean_ntdll_stubs();
-    if stubs.is_empty() {
-        return (0, 1);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        return (0, 0);
     }
-    let mut t1 = 0u32;
-    let mut total = 0u32;
-    for rec in &stubs {
-        let mem_stub =
-            unsafe { core::slice::from_raw_parts(rec.live_addr as *const u8, NTDLL_STUB_LEN) };
-        if mem_stub != rec.disk_stub {
-            total += 1;
-            if rec.is_tier1_antidebug {
-                t1 += 1;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let stubs = load_clean_ntdll_stubs();
+        let t1_resolved = stubs.iter().filter(|r| r.is_tier1_antidebug).count();
+        if stubs.is_empty() || t1_resolved < 7 {
+            return (1, 1);
+        }
+        let mut t1 = 0u32;
+        let mut total = 0u32;
+        for rec in &stubs {
+            let mem_stub =
+                unsafe { core::slice::from_raw_parts(rec.live_addr as *const u8, NTDLL_STUB_LEN) };
+            if mem_stub != rec.disk_stub {
+                total += 1;
+                if rec.is_tier1_antidebug {
+                    t1 += 1;
+                }
             }
         }
+        (t1, total)
     }
-    (t1, total)
 }
 
 #[cfg(windows)]
@@ -1170,12 +1249,39 @@ unsafe fn is_legit_system_target(target_addr: usize, sys_bases: &[*const u8]) ->
     sys_bases.contains(&(mbi.AllocationBase as *const u8))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn read_readable_usize(addr: usize) -> Option<usize> {
+    use windows::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+    };
+    if addr == 0 {
+        return None;
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(addr as *const core::ffi::c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if sz == 0 || mbi.State != MEM_COMMIT {
+        return None;
+    }
+    let raw_prot = mbi.Protect.0;
+    if (raw_prot & PAGE_GUARD.0) != 0 || (raw_prot & 0xFF) == PAGE_NOACCESS.0 {
+        return None;
+    }
+    let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    if region_end.saturating_sub(addr) < core::mem::size_of::<usize>() {
+        return None;
+    }
+    Some(core::ptr::read_unaligned(addr as *const usize))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 unsafe fn is_api_prologue_detoured(ptr: *const u8, sys_bases: &[*const u8]) -> bool {
     let b0 = *ptr;
     let b1 = *ptr.add(1);
     let b2 = *ptr.add(2);
-    // INT3 / INT 3 / UD2 / movabs rax / movabs r10 / push rax + movabs rax
     if b0 == 0xCC
         || (b0 == 0xCD && b1 == 0x03)
         || (b0 == 0x0F && b1 == 0x0B)
@@ -1186,35 +1292,33 @@ unsafe fn is_api_prologue_detoured(ptr: *const u8, sys_bases: &[*const u8]) -> b
     {
         return true;
     }
-    // Near JMP (`E9 rel32`): follow target — only flag if destination leaves trusted Windows DLLs
     if b0 == 0xE9 {
         let rel = i32::from_le_bytes([*ptr.add(1), *ptr.add(2), *ptr.add(3), *ptr.add(4)]) as isize;
         let target = (ptr as usize).wrapping_add(5).wrapping_add_signed(rel);
         return !is_legit_system_target(target, sys_bases);
     }
-    // RIP-relative indirect JMP (`FF 25 disp32` or `48 FF 25 disp32`): Windows API stubs legitimately
-    // use this to forward from advapi32/kernel32 -> kernelbase/sechost. Follow the pointer and flag
-    // ONLY if the target leaves trusted Windows system modules!
     if b0 == 0xFF && b1 == 0x25 {
         let disp =
             i32::from_le_bytes([*ptr.add(2), *ptr.add(3), *ptr.add(4), *ptr.add(5)]) as isize;
-        let slot = (ptr as usize).wrapping_add(6).wrapping_add_signed(disp) as *const usize;
-        let target = core::ptr::read_unaligned(slot);
+        let slot = (ptr as usize).wrapping_add(6).wrapping_add_signed(disp);
+        let Some(target) = read_readable_usize(slot) else {
+            return true;
+        };
         return !is_legit_system_target(target, sys_bases);
     }
     if b0 == 0x48 && b1 == 0xFF && b2 == 0x25 {
         let disp =
             i32::from_le_bytes([*ptr.add(3), *ptr.add(4), *ptr.add(5), *ptr.add(6)]) as isize;
-        let slot = (ptr as usize).wrapping_add(7).wrapping_add_signed(disp) as *const usize;
-        let target = core::ptr::read_unaligned(slot);
+        let slot = (ptr as usize).wrapping_add(7).wrapping_add_signed(disp);
+        let Some(target) = read_readable_usize(slot) else {
+            return true;
+        };
         return !is_legit_system_target(target, sys_bases);
     }
     false
 }
 
-/// Scans critical anti-debug and cryptographic signing prologues for inline detours.
-/// Resolves legitimate Windows RIP-relative forwarder thunks cleanly to eliminate false positives.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 unsafe fn scan_prologue_hooks() -> u32 {
     let sys_bases = collect_trusted_sys_module_bases();
     let targets: [(u64, u64); 10] = [
@@ -1241,11 +1345,15 @@ unsafe fn scan_prologue_hooks() -> u32 {
     suspects
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+unsafe fn scan_prologue_hooks() -> u32 {
+    0
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub fn scan_registry_api_hooks() -> u32 {
     unsafe {
         let mut sys_bases = collect_trusted_sys_module_bases();
-        #[cfg(target_arch = "x86_64")]
         if let Some(pp) = crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("powrprof.dll")) {
             sys_bases.push(pp);
         }
@@ -1272,7 +1380,7 @@ pub fn scan_registry_api_hooks() -> u32 {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 pub fn scan_registry_api_hooks() -> u32 {
     0
 }
@@ -1450,6 +1558,161 @@ pub fn read_embedded_trailer() -> Option<SignedIntegrityTrailer> {
         .ok()?;
     f.read_exact(&mut eof_buf).ok()?;
     decode_trailer_slice(&eof_buf, &magic)
+}
+
+fn decode_trailer_v2_slice(
+    tail: &[u8],
+    expected_magic: &[u8; 8],
+) -> Option<SignedIntegrityTrailerV2> {
+    if tail.len() < TRAILER_V2_WIRE_LEN || &tail[0..8] != expected_magic {
+        return None;
+    }
+    let mut expected_text_blake3 = [0u8; 32];
+    expected_text_blake3.copy_from_slice(&tail[8..40]);
+    let text_size = u32::from_le_bytes(tail[40..44].try_into().ok()?);
+
+    let mut expected_rdata_blake3 = [0u8; 32];
+    expected_rdata_blake3.copy_from_slice(&tail[44..76]);
+    let rdata_size = u32::from_le_bytes(tail[76..80].try_into().ok()?);
+
+    let mut expected_structural_blake3 = [0u8; 32];
+    expected_structural_blake3.copy_from_slice(&tail[80..112]);
+    let build_flags = u32::from_le_bytes(tail[112..116].try_into().ok()?);
+
+    let mut ed25519_sig = [0u8; 64];
+    ed25519_sig.copy_from_slice(&tail[116..180]);
+
+    Some(SignedIntegrityTrailerV2 {
+        magic: *expected_magic,
+        expected_text_blake3,
+        text_size,
+        expected_rdata_blake3,
+        rdata_size,
+        expected_structural_blake3,
+        build_flags,
+        ed25519_sig,
+    })
+}
+
+pub fn parse_embedded_trailer_v2(data: &[u8]) -> Option<(SignedIntegrityTrailerV2, usize)> {
+    if data.len() < TRAILER_V2_WIRE_LEN {
+        return None;
+    }
+    let magic = crate::obf_bytes!(crate::shield_gen::SHIELD_TRAILER_V2_MAGIC);
+    let try_decode_at = |start: usize| -> Option<SignedIntegrityTrailerV2> {
+        if start + TRAILER_V2_WIRE_LEN > data.len() {
+            return None;
+        }
+        decode_trailer_v2_slice(&data[start..start + TRAILER_V2_WIRE_LEN], &magic)
+    };
+
+    if data.len() >= 0x100 && data[0] == b'M' && data[1] == b'Z' {
+        if let Ok(lf_bytes) = data[0x3C..0x40].try_into() {
+            let e_lfanew = u32::from_le_bytes(lf_bytes) as usize;
+            if e_lfanew.saturating_add(24 + 120) <= data.len()
+                && &data[e_lfanew..e_lfanew + 4] == b"PE\0\0"
+            {
+                let opt_off = e_lfanew + 24;
+                let opt_magic =
+                    u16::from_le_bytes(data[opt_off..opt_off + 2].try_into().unwrap_or([0; 2]));
+                let dd_off = opt_off + if opt_magic == 0x20B { 112 } else { 96 };
+                let num_dd = if dd_off >= 4 && dd_off <= data.len() {
+                    u32::from_le_bytes(data[dd_off - 4..dd_off].try_into().unwrap_or([0; 4]))
+                        as usize
+                } else {
+                    0
+                };
+                if num_dd > 4 && dd_off + 5 * 8 <= data.len() {
+                    let sec_file_off = u32::from_le_bytes(
+                        data[dd_off + 32..dd_off + 36].try_into().unwrap_or([0; 4]),
+                    ) as usize;
+                    let sec_size = u32::from_le_bytes(
+                        data[dd_off + 36..dd_off + 40].try_into().unwrap_or([0; 4]),
+                    ) as usize;
+                    if sec_file_off >= TRAILER_V2_WIRE_LEN
+                        && sec_size > 0
+                        && sec_file_off <= data.len()
+                    {
+                        for pad in 0..=8usize {
+                            if sec_file_off >= TRAILER_V2_WIRE_LEN + pad {
+                                let cand = sec_file_off - pad - TRAILER_V2_WIRE_LEN;
+                                if let Some(tr) = try_decode_at(cand) {
+                                    return Some((tr, cand));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let eof_start = data.len() - TRAILER_V2_WIRE_LEN;
+    try_decode_at(eof_start).map(|tr| (tr, eof_start))
+}
+
+pub fn read_embedded_trailer_v2() -> Option<SignedIntegrityTrailerV2> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let exe = std::env::current_exe().ok()?;
+    let mut f = std::fs::File::open(exe).ok()?;
+    let file_len = f.metadata().ok()?.len() as usize;
+    if file_len < TRAILER_V2_WIRE_LEN {
+        return None;
+    }
+
+    let magic = crate::obf_bytes!(crate::shield_gen::SHIELD_TRAILER_V2_MAGIC);
+    let hdr_len = file_len.min(4096);
+    let mut hdr = vec![0u8; hdr_len];
+    f.read_exact(&mut hdr).ok()?;
+
+    if hdr.len() >= 0x100 && hdr[0] == b'M' && hdr[1] == b'Z' {
+        let e_lfanew = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
+        if e_lfanew.saturating_add(24 + 120) <= hdr.len()
+            && &hdr[e_lfanew..e_lfanew + 4] == b"PE\0\0"
+        {
+            let opt_off = e_lfanew + 24;
+            let opt_magic = u16::from_le_bytes(hdr[opt_off..opt_off + 2].try_into().ok()?);
+            let dd_off = opt_off + if opt_magic == 0x20B { 112 } else { 96 };
+            let num_dd = if dd_off >= 4 && dd_off <= hdr.len() {
+                u32::from_le_bytes(hdr[dd_off - 4..dd_off].try_into().unwrap_or([0; 4])) as usize
+            } else {
+                0
+            };
+            if num_dd > 4 && dd_off + 5 * 8 <= hdr.len() {
+                let sec_file_off =
+                    u32::from_le_bytes(hdr[dd_off + 32..dd_off + 36].try_into().ok()?) as usize;
+                let sec_size =
+                    u32::from_le_bytes(hdr[dd_off + 36..dd_off + 40].try_into().ok()?) as usize;
+                if sec_file_off >= TRAILER_V2_WIRE_LEN && sec_size > 0 && sec_file_off <= file_len {
+                    let win_start = sec_file_off.saturating_sub(TRAILER_V2_WIRE_LEN + 8);
+                    let win_len = sec_file_off - win_start;
+                    let mut win = vec![0u8; win_len];
+                    if f.seek(SeekFrom::Start(win_start as u64)).is_ok()
+                        && f.read_exact(&mut win).is_ok()
+                    {
+                        for pad in 0..=8usize {
+                            if win_len >= TRAILER_V2_WIRE_LEN + pad {
+                                let rel = win_len - pad - TRAILER_V2_WIRE_LEN;
+                                if let Some(tr) = decode_trailer_v2_slice(
+                                    &win[rel..rel + TRAILER_V2_WIRE_LEN],
+                                    &magic,
+                                ) {
+                                    return Some(tr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut eof_buf = [0u8; TRAILER_V2_WIRE_LEN];
+    f.seek(SeekFrom::Start((file_len - TRAILER_V2_WIRE_LEN) as u64))
+        .ok()?;
+    f.read_exact(&mut eof_buf).ok()?;
+    decode_trailer_v2_slice(&eof_buf, &magic)
 }
 
 #[cfg(all(test, windows))]

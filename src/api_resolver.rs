@@ -84,7 +84,7 @@ pub unsafe fn current_peb() -> *const u8 {
 /// Must be called on Windows.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub unsafe fn own_image_base() -> Option<*const u8> {
-    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
 
     let peb = current_peb();
     if peb.is_null() {
@@ -95,31 +95,92 @@ pub unsafe fn own_image_base() -> Option<*const u8> {
         return None;
     }
 
+    let mut peb_mbi = MEMORY_BASIC_INFORMATION::default();
+    let peb_sz = VirtualQuery(
+        Some(peb_base.cast()),
+        &mut peb_mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if peb_sz == 0
+        || peb_mbi.Type != MEM_IMAGE
+        || peb_mbi.AllocationBase as *const u8 != peb_base
+        || peb_mbi.RegionSize < 0x100
+    {
+        return None;
+    }
+    if *peb_base != b'M' || *peb_base.add(1) != b'Z' {
+        return None;
+    }
+    let e_lfanew =
+        u32::from_le_bytes(core::ptr::read_unaligned(peb_base.add(0x3C) as *const [u8; 4]))
+            as usize;
+    if !(0x40..=0x10_0000).contains(&e_lfanew) {
+        return None;
+    }
+    let nt = peb_base.add(e_lfanew);
+    if *nt != b'P' || *nt.add(1) != b'E' || *nt.add(2) != 0 || *nt.add(3) != 0 {
+        return None;
+    }
+
+    let mut self_mbi = MEMORY_BASIC_INFORMATION::default();
+    let self_sz = VirtualQuery(
+        Some(own_image_base as *const () as *const c_void),
+        &mut self_mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if self_sz == 0 || self_mbi.Type != MEM_IMAGE || self_mbi.AllocationBase.is_null() {
+        return None;
+    }
+    Some(peb_base)
+}
+
+/// # Safety
+/// Must be called on x86_64 Windows; parses the loaded PE header of the module containing this crate.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn own_code_bounds() -> Option<(usize, usize)> {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
+
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
     let sz = VirtualQuery(
-        Some(own_image_base as *const () as *const c_void),
+        Some(own_code_bounds as *const () as *const c_void),
         &mut mbi,
         core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
     );
-    if sz > 0 && !mbi.AllocationBase.is_null() {
-        let alloc_base = mbi.AllocationBase as *const u8;
-        // When compiled into a DLL/test harness (e.g. cargo test), our code may live
-        // in the test EXE (`alloc_base == peb_base`) or a loaded DLL. Only reject if
-        // PEB doesn't even start with MZ.
-        if *peb_base == b'M' && *peb_base.add(1) == b'Z' {
-            if alloc_base == peb_base {
-                return Some(peb_base);
-            }
-            // If running from a DLL loaded inside another host EXE, prefer PEB image base
-            // for main-EXE integrity checks as long as MZ+PE are valid.
-            return Some(peb_base);
-        }
+    if sz == 0 || mbi.Type != MEM_IMAGE || mbi.AllocationBase.is_null() {
+        return None;
     }
-    if *peb_base == b'M' && *peb_base.add(1) == b'Z' {
-        Some(peb_base)
-    } else {
-        None
+    let base = mbi.AllocationBase as *const u8;
+    if *base != b'M' || *base.add(1) != b'Z' {
+        return None;
     }
+    let e_lfanew =
+        u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4])) as usize;
+    if !(0x40..=0x10_0000).contains(&e_lfanew) {
+        return None;
+    }
+    let nt = base.add(e_lfanew);
+    if *nt != b'P'
+        || *nt.add(1) != b'E'
+        || *nt.add(2) != 0
+        || *nt.add(3) != 0
+        || u16::from_le_bytes(core::ptr::read_unaligned(nt.add(24) as *const [u8; 2])) != 0x20B
+    {
+        return None;
+    }
+    let size_of_image =
+        u32::from_le_bytes(core::ptr::read_unaligned(nt.add(24 + 56) as *const [u8; 4])) as usize;
+    if size_of_image < 0x200 {
+        return None;
+    }
+    let start = base as usize;
+    Some((start, start.saturating_add(size_of_image)))
+}
+
+/// # Safety
+/// Stub returning `None` on non-Windows x86_64 targets.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub unsafe fn own_code_bounds() -> Option<(usize, usize)> {
+    None
 }
 
 #[cfg(all(windows, not(target_arch = "x86_64")))]
@@ -154,10 +215,71 @@ fn hash_utf16_ascii_lower(slice: &[u16], build_salt: u64) -> u64 {
     (h ^ build_salt.rotate_left(API_MOD_ROT)).wrapping_mul(API_FINAL_MIX)
 }
 
-/// # Safety
-/// Walks the process PEB loader list; caller must ensure no concurrent loader table corruption.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub unsafe fn find_module_base_by_hash(target_mod_hash: u64) -> Option<*const u8> {
+type LdrLockLoaderLockFn = unsafe extern "system" fn(u32, *mut u32, *mut *mut c_void) -> i32;
+#[cfg(all(windows, target_arch = "x86_64"))]
+type LdrUnlockLoaderLockFn = unsafe extern "system" fn(u32, *mut c_void) -> i32;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static LOADER_LOCK_FNS: std::sync::OnceLock<(Option<LdrLockLoaderLockFn>, Option<LdrUnlockLoaderLockFn>)> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct LoaderLockGuard {
+    unlock: Option<LdrUnlockLoaderLockFn>,
+    cookie: *mut c_void,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl LoaderLockGuard {
+    unsafe fn acquire() -> Self {
+        let &(lock_opt, unlock_opt) = LOADER_LOCK_FNS.get_or_init(|| {
+            let lock_fn = resolve_export_recursive(
+                crate::mod_hash!("ntdll.dll"),
+                crate::api_hash!("LdrLockLoaderLock"),
+                None,
+                0,
+            )
+            .map(|p| core::mem::transmute::<*const c_void, LdrLockLoaderLockFn>(p));
+            let unlock_fn = resolve_export_recursive(
+                crate::mod_hash!("ntdll.dll"),
+                crate::api_hash!("LdrUnlockLoaderLock"),
+                None,
+                0,
+            )
+            .map(|p| core::mem::transmute::<*const c_void, LdrUnlockLoaderLockFn>(p));
+            (lock_fn, unlock_fn)
+        });
+        if let (Some(lock_fn), Some(unlock_fn)) = (lock_opt, unlock_opt) {
+            let mut disposition: u32 = 0;
+            let mut cookie: *mut c_void = core::ptr::null_mut();
+            if lock_fn(0, &mut disposition, &mut cookie) == 0 && disposition == 1 {
+                return Self {
+                    unlock: Some(unlock_fn),
+                    cookie,
+                };
+            }
+        }
+        Self {
+            unlock: None,
+            cookie: core::ptr::null_mut(),
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for LoaderLockGuard {
+    fn drop(&mut self) {
+        if let Some(unlock_fn) = self.unlock {
+            unsafe {
+                let _ = unlock_fn(0, self.cookie);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn find_module_base_by_hash_unlocked(target_mod_hash: u64) -> Option<*const u8> {
     let peb = current_peb();
     if peb.is_null() {
         return None;
@@ -192,6 +314,14 @@ pub unsafe fn find_module_base_by_hash(target_mod_hash: u64) -> Option<*const u8
     None
 }
 
+/// # Safety
+/// Walks the process PEB loader list under the Windows loader lock.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn find_module_base_by_hash(target_mod_hash: u64) -> Option<*const u8> {
+    let _ldr_guard = LoaderLockGuard::acquire();
+    find_module_base_by_hash_unlocked(target_mod_hash)
+}
+
 /// Collects the image base addresses of all loaded modules whose PEB `FullDllName`
 /// resides inside the OS `System32` directory (case-insensitive, rejecting `..` traversal).
 /// Used to verify IAT thunks and API forwarder targets without maintaining a brittle static DLL list.
@@ -222,6 +352,7 @@ pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
         prefix.push(b'\\' as u16);
     }
 
+    let _ldr_guard = LoaderLockGuard::acquire();
     let peb = current_peb();
     if peb.is_null() {
         return Vec::new();
@@ -289,6 +420,7 @@ pub unsafe fn resolve_export_by_hash(
     target_mod_hash: u64,
     target_fn_hash: u64,
 ) -> Option<*const c_void> {
+    let _ldr_guard = LoaderLockGuard::acquire();
     resolve_export_recursive(target_mod_hash, target_fn_hash, None, 0)
 }
 
@@ -302,7 +434,7 @@ unsafe fn resolve_export_recursive(
     if depth > 6 {
         return None;
     }
-    let base = find_module_base_by_hash(target_mod_hash)?;
+    let base = find_module_base_by_hash_unlocked(target_mod_hash)?;
     if *base != b'M' || *base.add(1) != b'Z' {
         return None;
     }
@@ -579,7 +711,7 @@ mod tests {
     fn forwarder_chain_resolves_sechost_api_set_exports() {
         use windows::Win32::System::LibraryLoader::LoadLibraryW;
         unsafe {
-            let adv_w = kiwi_obf_macro::obf_wstr!("advapi32.dll");
+            let adv_w = crate::obf_wstr!("advapi32.dll");
             let _ = LoadLibraryW(windows::core::PCWSTR(adv_w.as_ptr()));
             // On Windows 10/11, advapi32!ChangeServiceConfigW forwards via api-ms-win-service-* -> sechost.dll
             assert!(resolve_export_by_hash(

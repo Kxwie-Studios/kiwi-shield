@@ -17,10 +17,13 @@ jobs:
           components: clippy
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run unit, proc-macro, and adversarial tests
+      - name: Run debug unit, proc-macro, and adversarial tests
         run: cargo test --workspace --all-targets
-      - name: Verify release build with injected attestation secret
+      - name: Run release build and full test suite with required build secrets
         shell: pwsh
         run: |
+          $env:KIWI_SHIELD_REQUIRE_SECRET = "1"
+          $env:KIWI_SHIELD_BUILD_SECRET = "ci-ephemeral-shield-secret-32bytes-min"
+          $env:KIWI_VM_BUILD_SECRET = "ci-ephemeral-vm-secret-32bytes-min"
           $env:KIWI_VM_ATTEST_SECRET_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-          cargo check --workspace --release
+          cargo test --workspace --release

@@ -34,7 +34,7 @@ Add `kiwi-shield` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.2.0" }
+kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.3.0" }
 ```
 
 ### Initializing the runtime and attesting execution
@@ -97,10 +97,11 @@ cargo test --workspace --all-targets
 Release check with private build secrets:
 
 ```powershell
+$env:KIWI_SHIELD_REQUIRE_SECRET = "1"
 $env:KIWI_SHIELD_BUILD_SECRET = "<private-secret>"
 $env:KIWI_VM_BUILD_SECRET = "<private-secret>"
 $env:KIWI_VM_ATTEST_SECRET_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-cargo check --workspace --release
+cargo test --workspace --release
 ```
 
 ## License

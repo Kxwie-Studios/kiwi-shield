@@ -120,6 +120,18 @@ pub fn check_text_page_rwx_tamper() -> bool {
             u16::from_le_bytes(core::ptr::read_unaligned(nt.add(6) as *const [u8; 2])) as usize;
         let opt_size =
             u16::from_le_bytes(core::ptr::read_unaligned(nt.add(20) as *const [u8; 2])) as usize;
+        if num_sections > 96 || opt_size < 120 {
+            return false;
+        }
+        let size_of_image =
+            u32::from_le_bytes(core::ptr::read_unaligned(nt.add(24 + 56) as *const [u8; 4]))
+                as usize;
+        let sec_table_off = e_lfanew.saturating_add(24).saturating_add(opt_size);
+        if size_of_image < 0x200
+            || sec_table_off.saturating_add(num_sections.saturating_mul(40)) > size_of_image
+        {
+            return false;
+        }
         let sec_table = nt.add(24 + opt_size);
 
         for i in 0..num_sections {
@@ -134,8 +146,12 @@ pub fn check_text_page_rwx_tamper() -> bool {
                 let va =
                     u32::from_le_bytes(core::ptr::read_unaligned(sec.add(12) as *const [u8; 4]))
                         as usize;
+                if va >= size_of_image {
+                    continue;
+                }
+                let span = vsize.max(4096).min(size_of_image - va);
                 let sec_start = base.add(va) as usize;
-                let sec_end = sec_start.saturating_add(vsize.max(4096));
+                let sec_end = sec_start.saturating_add(span);
                 let mut cursor = sec_start;
 
                 while cursor < sec_end {
@@ -338,9 +354,9 @@ pub fn scan_debugger_windows() -> bool {
             return false;
         };
         let find_win: FindWindowAFn = core::mem::transmute(raw);
-        let c0 = kiwi_obf_macro::obf_cstr!("OLLYDBG");
-        let c1 = kiwi_obf_macro::obf_cstr!("WinDbgFrameClass");
-        let c2 = kiwi_obf_macro::obf_cstr!("PROCMON_WINDOW_CLASS");
+        let c0 = crate::obf_cstr!("OLLYDBG");
+        let c1 = crate::obf_cstr!("WinDbgFrameClass");
+        let c2 = crate::obf_cstr!("PROCMON_WINDOW_CLASS");
         for cls in [&c0[..], &c1[..], &c2[..]] {
             if !find_win(cls.as_ptr(), core::ptr::null()).is_null() {
                 return true;
@@ -416,10 +432,11 @@ fn probe_timing_anomaly_soft() -> u64 {
             if elapsed_ms > 50 {
                 raw_flags |= FLAG_TIMING_DRIFT;
             }
-            // SpeedHack / time-freeze cross-check against unhookable KUSER_SHARED_DATA.InterruptTime
-            let kuser_ms = k1.saturating_sub(k0) / 10_000;
-            if kuser_ms > 50 && elapsed_ms == 0 {
-                raw_flags |= FLAG_TIMING_DRIFT;
+            if k0 != 0 && k1 >= k0 {
+                let kuser_ms = k1.saturating_sub(k0) / 10_000;
+                if kuser_ms > 50 && elapsed_ms == 0 {
+                    raw_flags |= FLAG_TIMING_DRIFT;
+                }
             }
         }
         if raw_flags != 0 {
@@ -584,24 +601,26 @@ pub fn probe_debug_flags(inline_hook_suspects: u32) -> u64 {
                     mask |= FLAG_PEB_NT_GLOBAL_FLAG;
                 }
 
-                // PEB->ProcessHeap (+0x30) debug heap flags (Vista+/Win10/11 x64: Flags +0x70, ForceFlags +0x74)
                 let os_major = u32::from_le_bytes(core::ptr::read_unaligned(
                     peb.add(0x118) as *const [u8; 4],
                 ));
                 if os_major >= 6 {
                     let proc_heap = core::ptr::read_unaligned(peb.add(0x30) as *const *const u8);
                     if !proc_heap.is_null() {
-                        // Exact Windows debug-heap bits: HEAP_TAIL_CHECKING (0x20) |
-                        // HEAP_FREE_CHECKING (0x40) | HEAP_VALIDATE_PARAMETERS (0x4000_0000)
-                        const DEBUG_HEAP_BITS: u32 = 0x4000_0060;
-                        let h_flags = u32::from_le_bytes(core::ptr::read_unaligned(
-                            proc_heap.add(0x70) as *const [u8; 4],
+                        let seg_sig = u32::from_le_bytes(core::ptr::read_unaligned(
+                            proc_heap.add(0x10) as *const [u8; 4],
                         ));
-                        let h_force = u32::from_le_bytes(core::ptr::read_unaligned(
-                            proc_heap.add(0x74) as *const [u8; 4],
-                        ));
-                        if (h_flags & DEBUG_HEAP_BITS) != 0 || (h_force & DEBUG_HEAP_BITS) != 0 {
-                            mask |= FLAG_HEAP_DEBUG_FLAG;
+                        if seg_sig == 0xFFEE_FFEE {
+                            const DEBUG_HEAP_BITS: u32 = 0x4000_0060;
+                            let h_flags = u32::from_le_bytes(core::ptr::read_unaligned(
+                                proc_heap.add(0x70) as *const [u8; 4],
+                            ));
+                            let h_force = u32::from_le_bytes(core::ptr::read_unaligned(
+                                proc_heap.add(0x74) as *const [u8; 4],
+                            ));
+                            if (h_flags & DEBUG_HEAP_BITS) != 0 || (h_force & DEBUG_HEAP_BITS) != 0 {
+                                mask |= FLAG_HEAP_DEBUG_FLAG;
+                            }
                         }
                     }
                 }
