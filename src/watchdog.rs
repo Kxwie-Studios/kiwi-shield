@@ -227,13 +227,14 @@ impl IntegrityWatchdog {
         }
 
         let beats = self.heartbeat_count.load(Ordering::Acquire);
-        if beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed {
-            #[cfg(not(debug_assertions))]
+        let frozen = beats > 1
+            && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed;
+        #[cfg(not(debug_assertions))]
+        if frozen {
             self.latched_tamper_mask
                 .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
-            return true;
         }
-        false
+        frozen
     }
 }
 
