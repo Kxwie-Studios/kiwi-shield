@@ -456,16 +456,12 @@ fn is_x64_trampoline_at(w: &[u8], pos: usize) -> bool {
             return true;
         }
     }
-    if pos + 12 < w.len()
+    pos + 12 < w.len()
         && w[pos] == 0x50
         && w[pos + 1] == 0x48
         && w[pos + 2] == 0xB8
         && w[pos + 11] == 0xFF
         && (w[pos + 12] == 0xE0 || w[pos + 12] == 0xD0)
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
