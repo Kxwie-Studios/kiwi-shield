@@ -169,13 +169,25 @@ fn scan_capture_windows(report: &mut MonitorGuardReport) {
     type FindWindowWFn = unsafe extern "system" fn(*const u16, *const u16) -> *mut c_void;
 
     unsafe {
-        let Some(raw) = crate::api_resolver::resolve_export_by_hash(
+        #[cfg(target_arch = "x86_64")]
+        let Some(pinned) = crate::api_resolver::resolve_pinned_export_by_hash(
             crate::mod_hash!("user32.dll"),
             crate::api_hash!("FindWindowW"),
         ) else {
             return;
         };
-        let find_win: FindWindowWFn = core::mem::transmute(raw);
+        #[cfg(target_arch = "x86_64")]
+        let find_win: FindWindowWFn = core::mem::transmute(pinned.as_ptr());
+        #[cfg(not(target_arch = "x86_64"))]
+        let find_win: FindWindowWFn = {
+            let Some(raw) = crate::api_resolver::resolve_export_by_hash(
+                crate::mod_hash!("user32.dll"),
+                crate::api_hash!("FindWindowW"),
+            ) else {
+                return;
+            };
+            core::mem::transmute(raw)
+        };
 
         let c0 = crate::obf_wstr!("PROCMON_WINDOW_CLASS");
         let c1 = crate::obf_wstr!("ProcessHacker");

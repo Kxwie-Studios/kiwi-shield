@@ -347,13 +347,25 @@ pub fn scan_debugger_windows() -> bool {
     type FindWindowAFn = unsafe extern "system" fn(*const u8, *const u8) -> *mut c_void;
 
     unsafe {
-        let Some(raw) = crate::api_resolver::resolve_export_by_hash(
+        #[cfg(target_arch = "x86_64")]
+        let Some(pinned) = crate::api_resolver::resolve_pinned_export_by_hash(
             crate::mod_hash!("user32.dll"),
             crate::api_hash!("FindWindowA"),
         ) else {
             return false;
         };
-        let find_win: FindWindowAFn = core::mem::transmute(raw);
+        #[cfg(target_arch = "x86_64")]
+        let find_win: FindWindowAFn = core::mem::transmute(pinned.as_ptr());
+        #[cfg(not(target_arch = "x86_64"))]
+        let find_win: FindWindowAFn = {
+            let Some(raw) = crate::api_resolver::resolve_export_by_hash(
+                crate::mod_hash!("user32.dll"),
+                crate::api_hash!("FindWindowA"),
+            ) else {
+                return false;
+            };
+            core::mem::transmute(raw)
+        };
         let c0 = crate::obf_cstr!("OLLYDBG");
         let c1 = crate::obf_cstr!("WinDbgFrameClass");
         let c2 = crate::obf_cstr!("PROCMON_WINDOW_CLASS");

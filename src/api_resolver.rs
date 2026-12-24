@@ -219,10 +219,61 @@ fn hash_utf16_ascii_lower(slice: &[u16], build_salt: u64) -> u64 {
 type LdrLockLoaderLockFn = unsafe extern "system" fn(u32, *mut u32, *mut *mut c_void) -> i32;
 #[cfg(all(windows, target_arch = "x86_64"))]
 type LdrUnlockLoaderLockFn = unsafe extern "system" fn(u32, *mut c_void) -> i32;
+#[cfg(all(windows, target_arch = "x86_64"))]
+type LdrAddRefDllFn = unsafe extern "system" fn(u32, *mut c_void) -> i32;
+#[cfg(all(windows, target_arch = "x86_64"))]
+type LdrUnloadDllFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-static LOADER_LOCK_FNS: std::sync::OnceLock<(Option<LdrLockLoaderLockFn>, Option<LdrUnlockLoaderLockFn>)> =
-    std::sync::OnceLock::new();
+struct LoaderApi {
+    lock: Option<LdrLockLoaderLockFn>,
+    unlock: Option<LdrUnlockLoaderLockFn>,
+    add_ref: Option<LdrAddRefDllFn>,
+    unload: Option<LdrUnloadDllFn>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static LOADER_API: std::sync::OnceLock<LoaderApi> = std::sync::OnceLock::new();
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn loader_api() -> &'static LoaderApi {
+    LOADER_API.get_or_init(|| {
+        let lock = resolve_export_recursive_with_base(
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("LdrLockLoaderLock"),
+            None,
+            0,
+        )
+        .map(|(p, _)| core::mem::transmute::<*const c_void, LdrLockLoaderLockFn>(p));
+        let unlock = resolve_export_recursive_with_base(
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("LdrUnlockLoaderLock"),
+            None,
+            0,
+        )
+        .map(|(p, _)| core::mem::transmute::<*const c_void, LdrUnlockLoaderLockFn>(p));
+        let add_ref = resolve_export_recursive_with_base(
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("LdrAddRefDll"),
+            None,
+            0,
+        )
+        .map(|(p, _)| core::mem::transmute::<*const c_void, LdrAddRefDllFn>(p));
+        let unload = resolve_export_recursive_with_base(
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("LdrUnloadDll"),
+            None,
+            0,
+        )
+        .map(|(p, _)| core::mem::transmute::<*const c_void, LdrUnloadDllFn>(p));
+        LoaderApi {
+            lock,
+            unlock,
+            add_ref,
+            unload,
+        }
+    })
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 struct LoaderLockGuard {
@@ -233,24 +284,8 @@ struct LoaderLockGuard {
 #[cfg(all(windows, target_arch = "x86_64"))]
 impl LoaderLockGuard {
     unsafe fn acquire() -> Self {
-        let &(lock_opt, unlock_opt) = LOADER_LOCK_FNS.get_or_init(|| {
-            let lock_fn = resolve_export_recursive(
-                crate::mod_hash!("ntdll.dll"),
-                crate::api_hash!("LdrLockLoaderLock"),
-                None,
-                0,
-            )
-            .map(|p| core::mem::transmute::<*const c_void, LdrLockLoaderLockFn>(p));
-            let unlock_fn = resolve_export_recursive(
-                crate::mod_hash!("ntdll.dll"),
-                crate::api_hash!("LdrUnlockLoaderLock"),
-                None,
-                0,
-            )
-            .map(|p| core::mem::transmute::<*const c_void, LdrUnlockLoaderLockFn>(p));
-            (lock_fn, unlock_fn)
-        });
-        if let (Some(lock_fn), Some(unlock_fn)) = (lock_opt, unlock_opt) {
+        let api = loader_api();
+        if let (Some(lock_fn), Some(unlock_fn)) = (api.lock, api.unlock) {
             let mut disposition: u32 = 0;
             let mut cookie: *mut c_void = core::ptr::null_mut();
             if lock_fn(0, &mut disposition, &mut cookie) == 0 && disposition == 1 {
@@ -279,6 +314,32 @@ impl Drop for LoaderLockGuard {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub struct PinnedExport {
+    ptr: *const c_void,
+    module_base: *mut c_void,
+    unload: LdrUnloadDllFn,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl PinnedExport {
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Drop for PinnedExport {
+    fn drop(&mut self) {
+        if !self.module_base.is_null() {
+            unsafe {
+                let _ = (self.unload)(self.module_base);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 unsafe fn find_module_base_by_hash_unlocked(target_mod_hash: u64) -> Option<*const u8> {
     let peb = current_peb();
     if peb.is_null() {
@@ -296,10 +357,15 @@ unsafe fn find_module_base_by_hash_unlocked(target_mod_hash: u64) -> Option<*con
     while !curr.is_null() && curr != list_head && guard < 1024 {
         guard += 1;
         let dll_base = core::ptr::read_unaligned(curr.add(0x20) as *const *const u8);
+        let entry_point = core::ptr::read_unaligned(curr.add(0x28) as *const usize);
         let name_len_bytes = core::ptr::read_unaligned(curr.add(0x48) as *const u16) as usize;
         let name_buf = core::ptr::read_unaligned(curr.add(0x50) as *const *const u16);
+        let flags = core::ptr::read_unaligned(curr.add(0x58) as *const u32);
+        const LDRP_PROCESS_ATTACH_CALLED: u32 = 0x0008_0000;
+        let initialized = entry_point == 0 || (flags & LDRP_PROCESS_ATTACH_CALLED) != 0;
 
-        if !dll_base.is_null()
+        if initialized
+            && !dll_base.is_null()
             && !name_buf.is_null()
             && (name_len_bytes & 1) == 0
             && (2..=512).contains(&name_len_bytes)
@@ -421,16 +487,39 @@ pub unsafe fn resolve_export_by_hash(
     target_fn_hash: u64,
 ) -> Option<*const c_void> {
     let _ldr_guard = LoaderLockGuard::acquire();
-    resolve_export_recursive(target_mod_hash, target_fn_hash, None, 0)
+    resolve_export_recursive_with_base(target_mod_hash, target_fn_hash, None, 0).map(|(p, _)| p)
+}
+
+/// # Safety
+/// Resolves an export and pins the owning DLL via `LdrAddRefDll` while holding the loader lock,
+/// preventing concurrent `FreeLibrary` unload races across the lifetime of the returned guard.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn resolve_pinned_export_by_hash(
+    target_mod_hash: u64,
+    target_fn_hash: u64,
+) -> Option<PinnedExport> {
+    let _ldr_guard = LoaderLockGuard::acquire();
+    let api = loader_api();
+    let (add_ref, unload) = (api.add_ref?, api.unload?);
+    let (ptr, base) =
+        resolve_export_recursive_with_base(target_mod_hash, target_fn_hash, None, 0)?;
+    if add_ref(0, base as *mut c_void) != 0 {
+        return None;
+    }
+    Some(PinnedExport {
+        ptr,
+        module_base: base as *mut c_void,
+        unload,
+    })
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe fn resolve_export_recursive(
+unsafe fn resolve_export_recursive_with_base(
     target_mod_hash: u64,
     target_fn_hash: u64,
     target_ordinal: Option<u16>,
     depth: usize,
-) -> Option<*const c_void> {
+) -> Option<(*const c_void, *const u8)> {
     if depth > 6 {
         return None;
     }
@@ -553,7 +642,7 @@ unsafe fn resolve_fn_rva_or_forwarder(
     exp_size: usize,
     fn_rva: usize,
     depth: usize,
-) -> Option<*const c_void> {
+) -> Option<(*const c_void, *const u8)> {
     if fn_rva == 0 || fn_rva >= size_of_image {
         return None;
     }
@@ -602,7 +691,7 @@ unsafe fn resolve_fn_rva_or_forwarder(
         };
 
         if let Some(resolved) =
-            resolve_export_recursive(next_mod_h, next_fn_h, next_ord, depth + 1)
+            resolve_export_recursive_with_base(next_mod_h, next_fn_h, next_ord, depth + 1)
         {
             return Some(resolved);
         }
@@ -623,7 +712,7 @@ unsafe fn resolve_fn_rva_or_forwarder(
                     continue;
                 }
                 if let Some(resolved) =
-                    resolve_export_recursive(host_h, next_fn_h, None, depth + 1)
+                    resolve_export_recursive_with_base(host_h, next_fn_h, None, depth + 1)
                 {
                     return Some(resolved);
                 }
@@ -632,7 +721,7 @@ unsafe fn resolve_fn_rva_or_forwarder(
         return None;
     }
 
-    Some(base.add(fn_rva) as *const c_void)
+    Some((base.add(fn_rva) as *const c_void, base))
 }
 
 /// # Safety
