@@ -16,13 +16,17 @@ pub fn kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
     cff::expand_kiwi_obf(attr, item)
 }
 
-/// Compile-time 64-bit FNV-1a ASCII case-insensitive module hash (`u64`).
+/// Deprecated unsalted 64-bit FNV-1a ASCII case-insensitive module hash (`u64`).
+/// Prefer `kiwi_shield::mod_hash!` for build-salted polymorphic hashes.
+#[deprecated(note = "Use kiwi_shield::mod_hash! for build-salted polymorphic hashes")]
 #[proc_macro]
 pub fn mod_hash(input: TokenStream) -> TokenStream {
     literals::expand_mod_hash(input)
 }
 
-/// Compile-time 64-bit FNV-1a exact-case API export hash (`u64`).
+/// Deprecated unsalted 64-bit FNV-1a exact-case API export hash (`u64`).
+/// Prefer `kiwi_shield::api_hash!` for build-salted polymorphic hashes.
+#[deprecated(note = "Use kiwi_shield::api_hash! for build-salted polymorphic hashes")]
 #[proc_macro]
 pub fn api_hash(input: TokenStream) -> TokenStream {
     literals::expand_api_hash(input)

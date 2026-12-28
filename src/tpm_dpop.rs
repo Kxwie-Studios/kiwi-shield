@@ -64,6 +64,33 @@ pub fn normalize_p256_low_s(sig: &mut [u8]) {
     }
 }
 
+pub fn is_p256_low_s(sig: &[u8]) -> bool {
+    if sig.len() != 64 {
+        return false;
+    }
+    let r = &sig[0..32];
+    let s = &sig[32..64];
+    let r_nonzero = r.iter().any(|&b| b != 0);
+    let s_nonzero = s.iter().any(|&b| b != 0);
+    r_nonzero && s_nonzero && r < &P256_ORDER_N[..] && s <= &P256_HALF_N[..]
+}
+
+#[cfg(windows)]
+pub fn verify_dpop_proof_with_freshness(
+    proof: &DpopProofHeader,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    integrity_header: Option<&str>,
+    now_unix: i64,
+    max_skew_secs: u64,
+) -> bool {
+    if proof.timestamp.abs_diff(now_unix) > max_skew_secs {
+        return false;
+    }
+    verify_dpop_proof(proof, method, path, body, integrity_header)
+}
+
 #[cfg(windows)]
 pub fn verify_dpop_proof(
     proof: &DpopProofHeader,
@@ -82,6 +109,16 @@ pub fn verify_dpop_proof(
     if proof.jwk.kty != "EC" || proof.jwk.crv != "P-256" {
         return false;
     }
+    // Prevent canonical transcript delimiter injection
+    if method.contains('|')
+        || path.contains('|')
+        || proof.nonce.is_empty()
+        || proof.nonce.contains('|')
+        || method.bytes().any(|b| !(0x21..=0x7E).contains(&b))
+        || path.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return false;
+    }
     let Ok(x) = URL_SAFE_NO_PAD.decode(&proof.jwk.x) else {
         return false;
     };
@@ -91,7 +128,7 @@ pub fn verify_dpop_proof(
     let Ok(sig) = URL_SAFE_NO_PAD.decode(&proof.signature_b64) else {
         return false;
     };
-    if x.len() != 32 || y.len() != 32 || sig.len() != 64 {
+    if x.len() != 32 || y.len() != 32 || !is_p256_low_s(&sig) {
         return false;
     }
 

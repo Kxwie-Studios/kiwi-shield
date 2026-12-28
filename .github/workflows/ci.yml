@@ -6,6 +6,18 @@ on:
   pull_request:
 
 jobs:
+  ubuntu-check:
+    runs-on: ubuntu-latest
+    env:
+      KIWI_ALLOW_DEV_ATTEST_SECRET: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Check workspace compiles on Linux
+        run: cargo check --workspace --all-targets
+
   windows-test:
     runs-on: windows-latest
     env:

@@ -57,7 +57,7 @@ impl IntegrityWatchdog {
         // Omit custom thread name so the integrity watchdog isn't trivially spotlighted in Process Hacker
         let join_handle = std::thread::Builder::new()
             .spawn(move || {
-                let _ = hide_current_thread_from_debugger();
+                let hide_ok = hide_current_thread_from_debugger();
                 let mut jitter_state: u64 =
                     crate::shield_gen::WD_JITTER_SEED ^ (expected_pe_hash[0] as u64);
 
@@ -68,7 +68,11 @@ impl IntegrityWatchdog {
                     }
 
                     let mut hard_mask = 0u64;
-                    let mut soft_mask = 0u64;
+                    let mut soft_mask = if cfg!(all(windows, not(debug_assertions))) && !hide_ok {
+                        crate::anti_debug::FLAG_NT_DEBUG_FLAGS
+                    } else {
+                        0u64
+                    };
                     let mut beat_hash_seed = 0u64;
 
                     match capture_live_pe_integrity() {
@@ -251,7 +255,8 @@ impl IntegrityWatchdog {
         let last = self.last_beat_elapsed_ms.load(Ordering::Acquire);
         let now = self.spawn_instant.elapsed().as_millis() as u64;
         if now.saturating_sub(last) > 12_000 {
-            if self.ping_watchdog(Duration::from_millis(1_500)) {
+            // Wake the watchdog thread to distinguish Modern Standby (S0ix) resume from a suspended thread
+            if self.ping_watchdog(Duration::from_millis(2_500)) {
                 return false;
             }
             #[cfg(not(debug_assertions))]

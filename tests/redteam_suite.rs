@@ -14,7 +14,8 @@ use kiwi_shield::pe_integrity::{
 use kiwi_shield::pe_vault::{
     open_vault_blob, seal_vault_blob, shannon_entropy, VaultError, VAULT_HEADER_LEN,
 };
-use kiwi_shield::tpm_dpop::verify_dpop_proof;
+#[cfg(windows)]
+use kiwi_shield::tpm_dpop::{verify_dpop_proof, verify_dpop_proof_with_freshness};
 use kiwi_shield::{
     verify_action_lease, verify_ed25519_jwt, ShieldRuntime, SignedActionLease,
 };
@@ -591,25 +592,54 @@ fn attack_9_v2_envelope_silent_aead_failure_and_v2_attest_mac() {
 
 #[test]
 fn attack_10_dpop_p256_signature_verifies_and_trailer_v2_roundtrips() {
-    let rt = ShieldRuntime::initialize(None);
-    let hdr = rt.client_integrity_header();
-    let proof = rt
-        .sign_dpop_with_integrity("POST", "/api/v1/attest", b"{\"x\":1}", Some(&hdr))
-        .expect("dpop signature");
-    assert!(verify_dpop_proof(
-        &proof,
-        "POST",
-        "/api/v1/attest",
-        b"{\"x\":1}",
-        Some(&hdr)
-    ));
-    assert!(!verify_dpop_proof(
-        &proof,
-        "POST",
-        "/api/v1/attest",
-        b"{\"x\":2}",
-        Some(&hdr)
-    ));
+    #[cfg(windows)]
+    {
+        let rt = ShieldRuntime::initialize(None);
+        let hdr = rt.client_integrity_header();
+        let proof = rt
+            .sign_dpop_with_integrity("POST", "/api/v1/attest", b"{\"x\":1}", Some(&hdr))
+            .expect("dpop signature");
+        assert!(verify_dpop_proof(
+            &proof,
+            "POST",
+            "/api/v1/attest",
+            b"{\"x\":1}",
+            Some(&hdr)
+        ));
+        assert!(verify_dpop_proof_with_freshness(
+            &proof,
+            "POST",
+            "/api/v1/attest",
+            b"{\"x\":1}",
+            Some(&hdr),
+            proof.timestamp,
+            60
+        ));
+        assert!(!verify_dpop_proof_with_freshness(
+            &proof,
+            "POST",
+            "/api/v1/attest",
+            b"{\"x\":1}",
+            Some(&hdr),
+            proof.timestamp.saturating_add(120),
+            60
+        ));
+        // Delimiter injection must be rejected
+        assert!(!verify_dpop_proof(
+            &proof,
+            "POST|evil",
+            "/api/v1/attest",
+            b"{\"x\":1}",
+            Some(&hdr)
+        ));
+        assert!(!verify_dpop_proof(
+            &proof,
+            "POST",
+            "/api/v1/attest",
+            b"{\"x\":2}",
+            Some(&hdr)
+        ));
+    }
 
     let mut pe = vec![0u8; 512];
     let tr2 = SignedIntegrityTrailerV2 {
@@ -628,4 +658,31 @@ fn attack_10_dpop_p256_signature_verifies_and_trailer_v2_roundtrips() {
     let (parsed, found_pos) = parse_embedded_trailer_v2(&pe).expect("v2 trailer");
     assert_eq!(found_pos, pos);
     assert_eq!(parsed.expected_structural_blake3, [0x44; 32]);
+}
+
+#[kiwi_obf_macro::kiwi_obf]
+fn explicit_unit_return_with_shadowing(mut x: u32, s: &str) -> () {
+    let mut acc = x.wrapping_add(1);
+    for x in 0..3u32 {
+        acc = acc.wrapping_add(x);
+    }
+    let min_str = s.min("zzzz");
+    let _len = min_str.len() as u32 + acc;
+    x = x.wrapping_add(1);
+    let _ = x;
+}
+
+#[test]
+fn v14_explicit_unit_return_shadowing_and_multibyte_nop_slack() {
+    explicit_unit_return_with_shadowing(5, "alpha");
+    assert!(kiwi_shield::pe_integrity::is_clean_text_slack(&[
+        0x00, 0xCC, 0x90, 0x66, 0x90, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x66, 0x0F, 0x1F, 0x84, 0x00,
+        0x00, 0x00, 0x00, 0x00
+    ]));
+    assert!(!kiwi_shield::pe_integrity::is_clean_text_slack(&[0x00, 0xE9, 0x00, 0x00, 0x00, 0x00]));
+    assert!(!kiwi_shield::tpm_dpop::is_p256_low_s(&[0xFF; 64]));
+    let mut valid_low_s = [0u8; 64];
+    valid_low_s[31] = 1;
+    valid_low_s[63] = 1;
+    assert!(kiwi_shield::tpm_dpop::is_p256_low_s(&valid_low_s));
 }

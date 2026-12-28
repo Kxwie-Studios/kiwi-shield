@@ -367,9 +367,8 @@ pub fn scan_debugger_windows() -> bool {
             core::mem::transmute(raw)
         };
         let c0 = crate::obf_cstr!("OLLYDBG");
-        let c1 = crate::obf_cstr!("WinDbgFrameClass");
-        let c2 = crate::obf_cstr!("PROCMON_WINDOW_CLASS");
-        for cls in [&c0[..], &c1[..], &c2[..]] {
+        let c1 = crate::obf_cstr!("PROCMON_WINDOW_CLASS");
+        for cls in [&c0[..], &c1[..]] {
             if !find_win(cls.as_ptr(), core::ptr::null()).is_null() {
                 return true;
             }
@@ -587,15 +586,14 @@ pub fn probe_soft_telemetry_flags(_inline_hook_suspects: u32) -> u64 {
 }
 
 #[cfg(windows)]
-pub fn probe_debug_flags(inline_hook_suspects: u32) -> u64 {
+pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
     use core::ffi::c_void;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
+    // Generic inline hooks (AV/EDR/game overlays) are reported via probe_soft_telemetry_flags()
+    // rather than hard-blocking clean machines.
     let mut mask = 0u64;
-    if inline_hook_suspects > 0 {
-        mask |= FLAG_INLINE_HOOK;
-    }
 
     unsafe {
         #[cfg(target_arch = "x86_64")]

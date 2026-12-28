@@ -541,9 +541,6 @@ fn expr_guaranteed_owned_value(expr: &Expr) -> bool {
                     | "ends_with"
                     | "contains"
                     | "eq_ignore_ascii_case"
-                    | "min"
-                    | "max"
-                    | "clamp"
                     | "abs"
                     | "pow"
                     | "rem_euclid"
@@ -676,6 +673,49 @@ fn collect_macro_tokens_idents(ts: TokenStream2, out: &mut HashSet<String>) {
     }
 }
 
+fn collect_pat_bound_idents(pat: &Pat, out: &mut HashSet<String>) {
+    match pat {
+        Pat::Ident(pi) => {
+            let name = pi.ident.to_string();
+            if name != "_" {
+                out.insert(name);
+            }
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_bound_idents(sub, out);
+            }
+        }
+        Pat::Tuple(pt) => {
+            for p in &pt.elems {
+                collect_pat_bound_idents(p, out);
+            }
+        }
+        Pat::TupleStruct(pts) => {
+            for p in &pts.elems {
+                collect_pat_bound_idents(p, out);
+            }
+        }
+        Pat::Struct(ps) => {
+            for f in &ps.fields {
+                collect_pat_bound_idents(&f.pat, out);
+            }
+        }
+        Pat::Slice(ps) => {
+            for p in &ps.elems {
+                collect_pat_bound_idents(p, out);
+            }
+        }
+        Pat::Reference(pr) => collect_pat_bound_idents(&pr.pat, out),
+        Pat::Type(pt) => collect_pat_bound_idents(&pt.pat, out),
+        Pat::Paren(pp) => collect_pat_bound_idents(&pp.pat, out),
+        Pat::Or(po) => {
+            for p in &po.cases {
+                collect_pat_bound_idents(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_expr_free_idents(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
         Expr::Path(ep) => {
@@ -710,16 +750,46 @@ fn collect_expr_free_idents(expr: &Expr, out: &mut HashSet<String>) {
             }
         }
         Expr::Cast(e) => collect_expr_free_idents(&e.expr, out),
-        Expr::Closure(e) => collect_expr_free_idents(&e.body, out),
+        Expr::Closure(e) => {
+            let mut inner = HashSet::new();
+            collect_expr_free_idents(&e.body, &mut inner);
+            let mut bound = HashSet::new();
+            for pat in &e.inputs {
+                collect_pat_bound_idents(pat, &mut bound);
+            }
+            for id in inner {
+                if !bound.contains(&id) {
+                    out.insert(id);
+                }
+            }
+        }
         Expr::Field(e) => collect_expr_free_idents(&e.base, out),
         Expr::ForLoop(e) => {
             collect_expr_free_idents(&e.expr, out);
-            collect_block_free_idents(&e.body, out);
+            let mut inner = HashSet::new();
+            collect_block_free_idents(&e.body, &mut inner);
+            let mut bound = HashSet::new();
+            collect_pat_bound_idents(&e.pat, &mut bound);
+            for id in inner {
+                if !bound.contains(&id) {
+                    out.insert(id);
+                }
+            }
         }
         Expr::Group(e) => collect_expr_free_idents(&e.expr, out),
         Expr::If(e) => {
             collect_expr_free_idents(&e.cond, out);
-            collect_block_free_idents(&e.then_branch, out);
+            let mut bound = HashSet::new();
+            if let Expr::Let(el) = &*e.cond {
+                collect_pat_bound_idents(&el.pat, &mut bound);
+            }
+            let mut then_ids = HashSet::new();
+            collect_block_free_idents(&e.then_branch, &mut then_ids);
+            for id in then_ids {
+                if !bound.contains(&id) {
+                    out.insert(id);
+                }
+            }
             if let Some((_, eb)) = &e.else_branch {
                 collect_expr_free_idents(eb, out);
             }
@@ -734,10 +804,18 @@ fn collect_expr_free_idents(expr: &Expr, out: &mut HashSet<String>) {
         Expr::Match(e) => {
             collect_expr_free_idents(&e.expr, out);
             for arm in &e.arms {
+                let mut bound = HashSet::new();
+                collect_pat_bound_idents(&arm.pat, &mut bound);
+                let mut arm_ids = HashSet::new();
                 if let Some((_, g)) = &arm.guard {
-                    collect_expr_free_idents(g, out);
+                    collect_expr_free_idents(g, &mut arm_ids);
                 }
-                collect_expr_free_idents(&arm.body, out);
+                collect_expr_free_idents(&arm.body, &mut arm_ids);
+                for id in arm_ids {
+                    if !bound.contains(&id) {
+                        out.insert(id);
+                    }
+                }
             }
         }
         Expr::MethodCall(e) => {
@@ -1027,9 +1105,10 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
                     return None;
                 }
 
-                // Shared refs `&T` and known Copy primitives do not move across loop iterations,
-                // so they stay directly in scope across every state!
-                if !is_shared_ref_type(&pt.ty) && !is_known_copy_type(&pt.ty) {
+                // Shared refs `&T` and immutable Copy primitives do not move across loop
+                // iterations, so they stay directly in scope across every state!
+                // Mutable Copy parameters are hoisted so locals cannot hold stale borrows across mutations.
+                if pi.mutability.is_some() || (!is_shared_ref_type(&pt.ty) && !is_known_copy_type(&pt.ty)) {
                     let idx = vars.len();
                     let slot_ident = format_ident!("__kw_arg_{}_{}", idx, pi.ident, span = Span::mixed_site());
                     vars.push(HoistedVar {
@@ -1074,6 +1153,36 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
             Stmt::Item(_) => unreachable!(),
             Stmt::Macro(sm) => {
                 if !sm.attrs.is_empty() {
+                    return None;
+                }
+                let mname = sm
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                let known_safe_stmt_macro = matches!(
+                    mname.as_str(),
+                    "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "println"
+                        | "eprintln"
+                        | "print"
+                        | "eprint"
+                        | "write"
+                        | "writeln"
+                        | "dbg"
+                        | "panic"
+                        | "unreachable"
+                        | "todo"
+                        | "unimplemented"
+                );
+                if !known_safe_stmt_macro {
                     return None;
                 }
                 flat_stmts.push(FlatStmtKind::RawStmt(stmt.clone()));
@@ -1505,7 +1614,10 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
 
-        let is_unit_ret = matches!(sig.output, ReturnType::Default);
+        let is_unit_ret = match &sig.output {
+            ReturnType::Default => true,
+            ReturnType::Type(_, ty) => matches!(&**ty, Type::Tuple(t) if t.elems.is_empty()),
+        };
 
         for stmt_idx in 0..stmt_count {
             let is_last = stmt_idx + 1 == stmt_count;
@@ -1782,6 +1894,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         #(#attrs)*
+        #[allow(unused_mut)]
         #vis #sig {
             #(#hoisted_item_toks)*
             let __kw_marker: u8 = 0;

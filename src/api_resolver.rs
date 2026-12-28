@@ -403,20 +403,38 @@ pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
     if sys_len == 0 || sys_len >= sys_buf.len() - 1 {
         return Vec::new();
     }
-    // Normalize prefix to lowercase UTF-16 with trailing backslash (e.g. `c:\windows\system32\`)
-    let mut prefix: Vec<u16> = sys_buf[..sys_len]
-        .iter()
-        .map(|&c| {
-            if (b'A' as u16..=b'Z' as u16).contains(&c) {
-                c + 32
-            } else {
-                c
-            }
-        })
-        .collect();
+    let to_lower_u16 = |c: u16| -> u16 {
+        if (b'A' as u16..=b'Z' as u16).contains(&c) {
+            c + 32
+        } else {
+            c
+        }
+    };
+    let mut prefix: Vec<u16> = sys_buf[..sys_len].iter().map(|&c| to_lower_u16(c)).collect();
     if prefix.last().copied() != Some(b'\\' as u16) {
         prefix.push(b'\\' as u16);
     }
+    // Derive Windows root directory (e.g. `c:\windows\`) so WinSxS / AppPatch64 / \SystemRoot\ are also trusted.
+    let win_root: Vec<u16> = {
+        let trimmed = &prefix[..prefix.len().saturating_sub(1)];
+        if let Some(pos) = trimmed.iter().rposition(|&c| c == b'\\' as u16) {
+            prefix[..=pos].to_vec()
+        } else {
+            prefix.clone()
+        }
+    };
+    let make_sub = |base: &[u16], sub: &[u8]| -> Vec<u16> {
+        let mut v = base.to_vec();
+        v.extend(sub.iter().map(|&b| b as u16));
+        v
+    };
+    let allowed_prefixes: [Vec<u16>; 4] = [
+        prefix,
+        make_sub(&win_root, b"winsxs\\"),
+        make_sub(&win_root, b"apppatch\\"),
+        make_sub(&win_root, b"apppatch64\\"),
+    ];
+    let sysroot_nt: Vec<u16> = b"\\systemroot\\".iter().map(|&b| b as u16).collect();
 
     let _ldr_guard = LoaderLockGuard::acquire();
     let peb = current_peb();
@@ -453,22 +471,32 @@ pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
             {
                 slice = &slice[4..];
             }
-            if slice.len() > prefix.len() {
-                let starts_ok = slice[..prefix.len()]
-                    .iter()
-                    .zip(prefix.iter())
-                    .all(|(&a, &b)| {
-                        let al = if (b'A' as u16..=b'Z' as u16).contains(&a) {
-                            a + 32
-                        } else {
-                            a
-                        };
-                        al == b
-                    });
-                let has_dotdot = slice
-                    .windows(2)
-                    .any(|w| w[0] == b'.' as u16 && w[1] == b'.' as u16);
-                if starts_ok && !has_dotdot {
+            let has_dotdot = slice
+                .windows(2)
+                .any(|w| w[0] == b'.' as u16 && w[1] == b'.' as u16);
+            if !has_dotdot {
+                let is_sysroot = slice.len() > sysroot_nt.len()
+                    && slice[..sysroot_nt.len()]
+                        .iter()
+                        .zip(sysroot_nt.iter())
+                        .all(|(&a, &b)| to_lower_u16(a) == b);
+                let normalized_owned;
+                let check_slice: &[u16] = if is_sysroot {
+                    let mut v = win_root.clone();
+                    v.extend_from_slice(&slice[sysroot_nt.len()..]);
+                    normalized_owned = v;
+                    &normalized_owned
+                } else {
+                    slice
+                };
+                let starts_ok = allowed_prefixes.iter().any(|pfx| {
+                    check_slice.len() > pfx.len()
+                        && check_slice[..pfx.len()]
+                            .iter()
+                            .zip(pfx.iter())
+                            .all(|(&a, &b)| to_lower_u16(a) == b)
+                });
+                if starts_ok {
                     out.push(dll_base);
                 }
             }
@@ -696,9 +724,18 @@ unsafe fn resolve_fn_rva_or_forwarder(
             return Some(resolved);
         }
 
-        // Windows 10/11 API-set forwarders (`api-ms-win-*` / `ext-ms-win-*`) map to one of
-        // the core Windows host DLLs. Walk compile-time hashed hosts (zero plaintext DLL names!).
+        // Windows 10/11 API-set forwarders (`api-ms-win-*` / `ext-ms-win-*`):
+        // First query real PEB.ApiSetMap v6 directly, then fall back to core host DLLs.
         if next_ord.is_none() {
+            if let Some(host_h) = resolve_api_set_v6_host_hash(dll_part, salt) {
+                if host_h != next_mod_h {
+                    if let Some(resolved) =
+                        resolve_export_recursive_with_base(host_h, next_fn_h, None, depth + 1)
+                    {
+                        return Some(resolved);
+                    }
+                }
+            }
             const API_SET_HOSTS: [u64; 6] = [
                 crate::mod_hash!("kernelbase.dll"),
                 crate::mod_hash!("sechost.dll"),
@@ -722,6 +759,87 @@ unsafe fn resolve_fn_rva_or_forwarder(
     }
 
     Some((base.add(fn_rva) as *const c_void, base))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn resolve_api_set_v6_host_hash(api_set_name: &[u8], salt: u64) -> Option<u64> {
+    if api_set_name.len() < 4 {
+        return None;
+    }
+    let pfx: [u8; 4] = [
+        api_set_name[0].to_ascii_lowercase(),
+        api_set_name[1].to_ascii_lowercase(),
+        api_set_name[2].to_ascii_lowercase(),
+        api_set_name[3].to_ascii_lowercase(),
+    ];
+    if &pfx != b"api-" && &pfx != b"ext-" {
+        return None;
+    }
+    // Strip trailing `-<version>` if present for HashedLength matching
+    let needle = match api_set_name.iter().rposition(|&b| b == b'-') {
+        Some(pos) if pos > 4 => &api_set_name[..pos],
+        _ => api_set_name,
+    };
+
+    let peb = current_peb();
+    if peb.is_null() {
+        return None;
+    }
+    let ns = core::ptr::read_unaligned(peb.add(0x68) as *const *const u8);
+    if ns.is_null() {
+        return None;
+    }
+    let version = u32::from_le_bytes(core::ptr::read_unaligned(ns as *const [u8; 4]));
+    let size = u32::from_le_bytes(core::ptr::read_unaligned(ns.add(4) as *const [u8; 4])) as usize;
+    let count = u32::from_le_bytes(core::ptr::read_unaligned(ns.add(12) as *const [u8; 4])) as usize;
+    let entry_off =
+        u32::from_le_bytes(core::ptr::read_unaligned(ns.add(16) as *const [u8; 4])) as usize;
+    if version != 6 || !(24..=16 * 1024 * 1024).contains(&size) || count > 4096 {
+        return None;
+    }
+    if entry_off.saturating_add(count.saturating_mul(24)) > size {
+        return None;
+    }
+
+    for i in 0..count {
+        let ent = ns.add(entry_off + i * 24);
+        let name_off =
+            u32::from_le_bytes(core::ptr::read_unaligned(ent.add(4) as *const [u8; 4])) as usize;
+        let hashed_len =
+            u32::from_le_bytes(core::ptr::read_unaligned(ent.add(12) as *const [u8; 4])) as usize;
+        let val_off =
+            u32::from_le_bytes(core::ptr::read_unaligned(ent.add(16) as *const [u8; 4])) as usize;
+        let val_count =
+            u32::from_le_bytes(core::ptr::read_unaligned(ent.add(20) as *const [u8; 4])) as usize;
+
+        if hashed_len != needle.len() * 2
+            || val_count == 0
+            || name_off.saturating_add(hashed_len) > size
+            || val_off.saturating_add(20) > size
+        {
+            continue;
+        }
+        let u16_name = core::slice::from_raw_parts(ns.add(name_off) as *const u16, needle.len());
+        let matches = u16_name.iter().zip(needle.iter()).all(|(&w, &b)| {
+            w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b)
+        });
+        if matches {
+            let ve = ns.add(val_off);
+            let host_off =
+                u32::from_le_bytes(core::ptr::read_unaligned(ve.add(12) as *const [u8; 4])) as usize;
+            let host_len =
+                u32::from_le_bytes(core::ptr::read_unaligned(ve.add(16) as *const [u8; 4])) as usize;
+            if host_len >= 2
+                && (host_len & 1) == 0
+                && host_off.saturating_add(host_len) <= size
+            {
+                let host_u16 =
+                    core::slice::from_raw_parts(ns.add(host_off) as *const u16, host_len / 2);
+                return Some(hash_utf16_ascii_lower(host_u16, salt));
+            }
+        }
+    }
+    None
 }
 
 /// # Safety

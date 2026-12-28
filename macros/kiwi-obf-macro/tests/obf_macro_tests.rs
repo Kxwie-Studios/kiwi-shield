@@ -332,6 +332,7 @@ fn obf_opaque_predicates_always_evaluate_correctly() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn mod_hash_and_api_hash_fnv1a_parity() {
     const NTDLL_LOWER: u64 = mod_hash!("ntdll.dll");
     const NTDLL_UPPER: u64 = mod_hash!("NTDLL.DLL");

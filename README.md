@@ -42,7 +42,7 @@ Add `kiwi-shield` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.3.0" }
+kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.4.0" }
 ```
 
 ### Initializing the runtime and attesting execution
@@ -114,4 +114,4 @@ cargo test --workspace --release
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

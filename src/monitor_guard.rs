@@ -74,7 +74,7 @@ fn scan_capture_processes(report: &mut MonitorGuardReport) {
     type Proc32Fn = unsafe extern "system" fn(*mut c_void, *mut PROCESSENTRY32W) -> i32;
 
     // All tool names are compile-time hashed (zero plaintext tool strings in .rdata!)
-    let monitor_hashes: [u64; 30] = [
+    let monitor_hashes: [u64; 29] = [
         crate::mod_hash!("procmon.exe"),
         crate::mod_hash!("procmon64.exe"),
         crate::mod_hash!("procmon64a.exe"),
@@ -88,7 +88,6 @@ fn scan_capture_processes(report: &mut MonitorGuardReport) {
         crate::mod_hash!("apimonitor-x64.exe"),
         crate::mod_hash!("apimonitor-x86.exe"),
         crate::mod_hash!("processhacker.exe"),
-        crate::mod_hash!("systeminformer.exe"),
         crate::mod_hash!("procdump.exe"),
         crate::mod_hash!("procdump64.exe"),
         crate::mod_hash!("pe-sieve64.exe"),

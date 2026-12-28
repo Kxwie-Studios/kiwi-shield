@@ -603,23 +603,21 @@ impl ShieldRuntime {
                                         (t2.build_flags & FLAG_VAULT_EMBEDDED) != 0;
                                 }
                             }
-                        }
-                        if !trailer_verified {
-                            if let Some(trailer) = pe_integrity::read_embedded_trailer() {
-                                let msg = trailer.canonical_payload();
-                                let sig = Signature::from_bytes(&trailer.ed25519_sig);
-                                if vk.verify_strict(&msg, &sig).is_ok() {
-                                    let sizes_ok = live_pe.as_ref().is_some_and(|lp| {
-                                        lp.text_size == trailer.text_size
-                                            && lp.rdata_size == trailer.rdata_size
-                                    });
-                                    if sizes_ok {
-                                        expected_pe_hash = trailer.expected_text_blake3;
-                                        expected_rdata_hash = trailer.expected_rdata_blake3;
-                                        trailer_verified = true;
-                                        trailer_requires_vault =
-                                            (trailer.build_flags & FLAG_VAULT_EMBEDDED) != 0;
-                                    }
+                        } else if let Some(trailer) = pe_integrity::read_embedded_trailer() {
+                            // Only accept legacy v1 trailer when NO v2 trailer marker is present (prevents downgrade)
+                            let msg = trailer.canonical_payload();
+                            let sig = Signature::from_bytes(&trailer.ed25519_sig);
+                            if vk.verify_strict(&msg, &sig).is_ok() {
+                                let sizes_ok = live_pe.as_ref().is_some_and(|lp| {
+                                    lp.text_size == trailer.text_size
+                                        && lp.rdata_size == trailer.rdata_size
+                                });
+                                if sizes_ok {
+                                    expected_pe_hash = trailer.expected_text_blake3;
+                                    expected_rdata_hash = trailer.expected_rdata_blake3;
+                                    trailer_verified = true;
+                                    trailer_requires_vault =
+                                        (trailer.build_flags & FLAG_VAULT_EMBEDDED) != 0;
                                 }
                             }
                         }
@@ -637,31 +635,34 @@ impl ShieldRuntime {
                             pubkey,
                         ) {
                             let mut policy_ok = true;
-                            // Parse & enforce sealed policy manifest (structural digest + section hash cross-check)
-                            if let Ok(manifest) =
-                                serde_json::from_slice::<VaultPolicyManifest>(&plaintext)
-                            {
-                                if let Some(ref exp_struct) = manifest.structural_blake3 {
-                                    if !exp_struct.eq_ignore_ascii_case(&hex::encode(
-                                        lp.pe_structural_blake3,
-                                    )) {
-                                        policy_ok = false;
+                            // Fail closed when sealed policy manifest fails JSON parsing
+                            match serde_json::from_slice::<VaultPolicyManifest>(&plaintext) {
+                                Ok(manifest) => {
+                                    if let Some(ref exp_struct) = manifest.structural_blake3 {
+                                        if !exp_struct.eq_ignore_ascii_case(&hex::encode(
+                                            lp.pe_structural_blake3,
+                                        )) {
+                                            policy_ok = false;
+                                        }
+                                    }
+                                    if let Some(ref exp_text) = manifest.text_blake3 {
+                                        if !exp_text
+                                            .eq_ignore_ascii_case(&hex::encode(lp.text_blake3))
+                                        {
+                                            policy_ok = false;
+                                        }
+                                    }
+                                    if let Some(ref exp_rdata) = manifest.rdata_blake3 {
+                                        if lp.rdata_size > 0
+                                            && !exp_rdata
+                                                .eq_ignore_ascii_case(&hex::encode(lp.rdata_blake3))
+                                        {
+                                            policy_ok = false;
+                                        }
                                     }
                                 }
-                                if let Some(ref exp_text) = manifest.text_blake3 {
-                                    if !exp_text
-                                        .eq_ignore_ascii_case(&hex::encode(lp.text_blake3))
-                                    {
-                                        policy_ok = false;
-                                    }
-                                }
-                                if let Some(ref exp_rdata) = manifest.rdata_blake3 {
-                                    if lp.rdata_size > 0
-                                        && !exp_rdata
-                                            .eq_ignore_ascii_case(&hex::encode(lp.rdata_blake3))
-                                    {
-                                        policy_ok = false;
-                                    }
+                                Err(_) => {
+                                    policy_ok = false;
                                 }
                             }
 
@@ -1015,18 +1016,10 @@ impl ShieldRuntime {
     pub fn check_execution_monitor_guard(&self) -> monitor_guard::MonitorGuardReport {
         let mut rep = monitor_guard::check_active_monitors(false);
         if pe_integrity::scan_registry_api_hooks() > 0 {
-            rep.flags |= monitor_guard::MONITOR_FLAG_API_HOOK;
+            // AV/EDR products routinely hook Reg* APIs; report as soft telemetry rather than hard-blocking clean hosts.
+            rep.soft_flags |= monitor_guard::MONITOR_FLAG_API_HOOK;
             rep.detected_tools
                 .push(crate::obf_str!("api_hook:registry").to_string());
-            if !cfg!(debug_assertions) {
-                rep.blocked = true;
-                rep.user_message = Some(
-                    crate::obf_str!(
-                        "Active API hook on Windows Registry functions detected. Close instrumentation tools and retry."
-                    )
-                    .to_string(),
-                );
-            }
         }
         rep
     }

@@ -46,6 +46,9 @@ fn forbid_unsafe_code_compatibility() {
     assert_eq!(obf_u64!(0x0010_0010), 0x0010_0010);
     assert!(obf_opaque_true!());
     assert!(!obf_opaque_false!());
-    assert_eq!(mod_hash!("Kernel32.dll"), mod_hash!("kernel32.dll"));
-    assert_ne!(api_hash!("GetTickCount"), api_hash!("gettickcount"));
+    #[allow(deprecated)]
+    {
+        assert_eq!(mod_hash!("Kernel32.dll"), mod_hash!("kernel32.dll"));
+        assert_ne!(api_hash!("GetTickCount"), api_hash!("gettickcount"));
+    }
 }

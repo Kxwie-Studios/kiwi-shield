@@ -373,15 +373,18 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
             }
         }
     }
-    if is_pe32_plus && lc_rva != 0 && lc_size >= 128 {
+    if is_pe32_plus && lc_rva != 0 && lc_size >= 4 {
         if let Some(lc_off) = rva_to_file_off(&sections, lc_rva) {
             let lc_struct_sz = if lc_off + 4 <= pe.len() {
                 u32::from_le_bytes(pe[lc_off..lc_off + 4].try_into().unwrap()) as usize
             } else {
                 0
             };
-            let lc_avail = (lc_size as usize).min(lc_struct_sz);
-            for field_off in [112usize, 120usize, 280usize, 288usize, 296usize] {
+            // MSVC sets DIR_LOAD_CONFIG.Size = 0x40 even when the struct header Size is 320+ bytes.
+            let lc_avail = lc_struct_sz
+                .max(lc_size as usize)
+                .min(pe.len().saturating_sub(lc_off));
+            for field_off in [112usize, 120usize, 280usize, 288usize, 296usize, 312usize] {
                 if field_off + 8 <= lc_avail && lc_off + field_off + 8 <= pe.len() {
                     let va = u64::from_le_bytes(
                         pe[lc_off + field_off..lc_off + field_off + 8]
@@ -639,16 +642,16 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
         let mut cfg_pointer_tampered = false;
         if is_pe32_plus
             && lc_rva != 0
-            && lc_size >= 128
-            && (lc_rva as usize).saturating_add(128) <= size_of_image
+            && lc_size >= 4
+            && (lc_rva as usize).saturating_add(4) <= size_of_image
         {
             let lc_ptr = base.add(lc_rva as usize);
             let lc_struct_sz =
                 u32::from_le_bytes(core::ptr::read_unaligned(lc_ptr as *const [u8; 4])) as usize;
-            let lc_avail = (lc_size as usize)
-                .min(lc_struct_sz)
+            let lc_avail = lc_struct_sz
+                .max(lc_size as usize)
                 .min(size_of_image.saturating_sub(lc_rva as usize));
-            for field_off in [112usize, 120usize, 280usize, 288usize, 296usize] {
+            for field_off in [112usize, 120usize, 280usize, 288usize, 296usize, 312usize] {
                 if field_off + 8 > lc_avail {
                     continue;
                 }
@@ -741,7 +744,7 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
                         base.add(slack_start),
                         slack_end - slack_start,
                     );
-                    if slack.iter().any(|&b| b != 0x00 && b != 0xCC && b != 0x90) {
+                    if !is_clean_text_slack(slack) {
                         text_slack_tampered = true;
                     }
                 }
@@ -797,6 +800,65 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             cfg_pointer_tampered,
         })
     }
+}
+
+pub fn is_clean_text_slack(slack: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < slack.len() {
+        match slack[i] {
+            0x00 | 0xCC | 0x90 => i += 1,
+            0x66 => {
+                // Multi-byte x64 NOPs: 66 90, 66 66 90, 66 0F 1F ...
+                let mut p = i;
+                while p < slack.len() && slack[p] == 0x66 {
+                    p += 1;
+                }
+                if p < slack.len() && slack[p] == 0x90 {
+                    i = p + 1;
+                } else if p + 2 < slack.len() && slack[p] == 0x0F && slack[p + 1] == 0x1F {
+                    if let Some(n) = x64_nop_0f1f_len(&slack[p..]) {
+                        i = p + n;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            0x0F if i + 2 < slack.len() && slack[i + 1] == 0x1F => {
+                if let Some(n) = x64_nop_0f1f_len(&slack[i..]) {
+                    i += n;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn x64_nop_0f1f_len(b: &[u8]) -> Option<usize> {
+    if b.len() < 3 || b[0] != 0x0F || b[1] != 0x1F {
+        return None;
+    }
+    let modrm = b[2];
+    if ((modrm >> 3) & 7) != 0 {
+        return None;
+    }
+    let modu = modrm >> 6;
+    let rm = modrm & 7;
+    let mut len = 3usize;
+    if modu != 3 && rm == 4 {
+        len += 1; // SIB
+    }
+    len += match modu {
+        0 if rm == 5 => 4,
+        1 => 1,
+        2 => 4,
+        _ => 0,
+    };
+    (len <= b.len()).then_some(len)
 }
 
 #[cfg(windows)]
