@@ -54,7 +54,6 @@ impl IntegrityWatchdog {
         let c_clone = Arc::clone(&chain);
         let snap_clone = Arc::clone(&latest_snapshot);
 
-        // Omit custom thread name so the integrity watchdog isn't trivially spotlighted in Process Hacker
         let join_handle = std::thread::Builder::new()
             .spawn(move || {
                 let hide_ok = hide_current_thread_from_debugger();
@@ -89,13 +88,12 @@ impl IntegrityWatchdog {
                             if snap.iat_hook_suspects > 0 {
                                 hard_mask |= FLAG_IAT_HOOKED;
                             }
-                            // Tier-1 anti-debug ntdll hooks (ScyllaHide / TitanHide / Frida) are HARD tamper!
+
                             if snap.ntdll_antidebug_hook_suspects > 0 {
                                 hard_mask |= FLAG_NTDLL_HOOKED;
                             }
                             hard_mask |= probe_debug_flags(snap.inline_hook_suspects);
 
-                            // Tier-2 general ntdll hooks (AV/EDR memory hooks) remain soft telemetry
                             if snap.ntdll_hook_suspects > 0 {
                                 soft_mask |= FLAG_NTDLL_HOOKED;
                             }
@@ -255,7 +253,6 @@ impl IntegrityWatchdog {
         let last = self.last_beat_elapsed_ms.load(Ordering::Acquire);
         let now = self.spawn_instant.elapsed().as_millis() as u64;
         if now.saturating_sub(last) > 12_000 {
-            // Wake the watchdog thread to distinguish Modern Standby (S0ix) resume from a suspended thread
             if self.ping_watchdog(Duration::from_millis(2_500)) {
                 return false;
             }
@@ -266,8 +263,8 @@ impl IntegrityWatchdog {
         }
 
         let beats = self.heartbeat_count.load(Ordering::Acquire);
-        let frozen = beats > 1
-            && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed;
+        let frozen =
+            beats > 1 && self.heartbeat_chain.load(Ordering::Acquire) == self.initial_chain_seed;
         #[cfg(not(debug_assertions))]
         if frozen {
             self.latched_tamper_mask

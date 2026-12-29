@@ -4,14 +4,12 @@ pub const FLAG_UNBACKED_EXEC_THREAD: u64 = 1 << 27;
 pub const FLAG_PAGE_GUARD_TRAP: u64 = 1 << 28;
 pub const FLAG_CRITICAL_FN_HOOKED: u64 = 1 << 29;
 
-/// Passive RE soft-telemetry probes (safe for gamers — zero AV/overlay false positives):
-/// - Parent process debugger check (`ProcessBasicInformation = 0` -> `InheritedFromUniqueProcessId`)
-/// - Passive Frida thread-name check (`GetThreadDescription` for `gum-js-loop` / `pool-frida`)
-/// - Unbacked `MEM_PRIVATE` executable thread start address check (ignoring `MEM_FREE` unloaded DLLs)
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn probe_re_soft_telemetry() -> u64 {
     use core::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
@@ -24,7 +22,6 @@ pub fn probe_re_soft_telemetry() -> u64 {
     let mut soft = 0u64;
 
     unsafe {
-        // 1. Parent process check via NtQueryInformationProcess(ProcessBasicInformation = 0)
         type NtQueryInfoProcFn =
             unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
         if let Some(raw) = crate::api_resolver::resolve_export_by_hash(
@@ -101,8 +98,10 @@ pub fn probe_re_soft_telemetry() -> u64 {
                                         .unwrap_or(entry.szExeFile.len());
                                     let pname = String::from_utf16_lossy(&entry.szExeFile[..len])
                                         .to_ascii_lowercase();
-                                    let ph =
-                                        crate::api_resolver::hash_module_name(pname.as_bytes(), salt);
+                                    let ph = crate::api_resolver::hash_module_name(
+                                        pname.as_bytes(),
+                                        salt,
+                                    );
                                     if dbg_parents.contains(&ph) {
                                         soft |= FLAG_INSTRUMENTATION_CB;
                                     }
@@ -119,7 +118,6 @@ pub fn probe_re_soft_telemetry() -> u64 {
             }
         }
 
-        // 2. Passive Frida thread description + unbacked committed executable MEM_PRIVATE thread scan
         type NtQueryInfoThreadFn =
             unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
         type GetThreadDescFn = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
@@ -178,7 +176,6 @@ pub fn probe_re_soft_telemetry() -> u64 {
                 if t_first(snap, &mut te) != 0 {
                     loop {
                         if te.th32OwnerProcessID == my_pid {
-                            // THREAD_QUERY_LIMITED_INFORMATION (0x0800)
                             let th = open_thread(0x0800, 0, te.th32ThreadID);
                             if !th.is_null() {
                                 if let Some(rq) = raw_qit {
@@ -205,7 +202,7 @@ pub fn probe_re_soft_telemetry() -> u64 {
                                             || bp == PAGE_EXECUTE_READ.0
                                             || bp == PAGE_EXECUTE_READWRITE.0
                                             || bp == PAGE_EXECUTE_WRITECOPY.0;
-                                        // Only flag committed executable non-image pages (ignores unloaded DLLs)
+
                                         if sz > 0
                                             && mbi.State == MEM_COMMIT
                                             && is_exec
@@ -309,9 +306,10 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
         match b[i] {
             0xC5 => {
                 let op_idx = i + 2;
-                let _op = *b.get(op_idx)?;
+                let op = *b.get(op_idx)?;
                 let mlen = x64_modrm_len(&b[op_idx + 1..])?;
-                let total = op_idx + 1 + mlen;
+                let imm = usize::from(matches!(op, 0x70..=0x73 | 0xC2 | 0xC4 | 0xC5 | 0xC6));
+                let total = op_idx + 1 + mlen + imm;
                 return (total <= b.len()).then_some(total);
             }
             0xC4 => {
@@ -343,10 +341,35 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
     i += 1;
 
     let body = match op {
-        0x50..=0x5F | 0x90 | 0x99 | 0xC3 | 0xC9 | 0xCC => 0,
-        0x6A | 0x70..=0x7F | 0xB0..=0xB7 | 0xCD | 0xEB => 1,
+        0x50..=0x5F
+        | 0x90
+        | 0x98
+        | 0x99
+        | 0x9C
+        | 0x9D
+        | 0xA4..=0xA7
+        | 0xAA..=0xAF
+        | 0xC3
+        | 0xC9
+        | 0xCC
+        | 0xF8..=0xFD => 0,
+        0x04
+        | 0x0C
+        | 0x14
+        | 0x1C
+        | 0x24
+        | 0x2C
+        | 0x34
+        | 0x3C
+        | 0x6A
+        | 0x70..=0x7F
+        | 0xA8
+        | 0xB0..=0xB7
+        | 0xCD
+        | 0xEB => 1,
         0xC2 => 2,
-        0x68 | 0xE8 | 0xE9 => {
+        0xC8 => 3,
+        0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D | 0x68 | 0xA9 | 0xE8 | 0xE9 => {
             if has_66 {
                 2
             } else {
@@ -371,8 +394,7 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
         | 0x30..=0x33
         | 0x38..=0x3B
         | 0x63
-        | 0x84..=0x8B
-        | 0x8D
+        | 0x84..=0x8E
         | 0x8F
         | 0xD0..=0xD3
         | 0xFE
@@ -386,7 +408,11 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
         0xF7 => {
             let reg = (*b.get(i)? >> 3) & 7;
             let imm = if reg <= 1 {
-                if has_66 { 2 } else { 4 }
+                if has_66 {
+                    2
+                } else {
+                    4
+                }
             } else {
                 0
             };
@@ -396,7 +422,7 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
             let op2 = *b.get(i)?;
             i += 1;
             match op2 {
-                0x0B | 0x31 | 0xC8..=0xCF => 0,
+                0x05 | 0x0B | 0x31 | 0x77 | 0xA2 | 0xC8..=0xCF => 0,
                 0x80..=0x8F => 4,
                 0x38 => {
                     let _op3 = *b.get(i)?;
@@ -413,21 +439,29 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
                 | 0x1F
                 | 0x28..=0x2F
                 | 0x40..=0x4F
-                | 0x57
-                | 0x6E
-                | 0x6F
+                | 0x50..=0x6F
+                | 0x74..=0x76
                 | 0x7E
                 | 0x7F
                 | 0x90..=0x9F
+                | 0xA3
+                | 0xA5
+                | 0xAB
+                | 0xAD
+                | 0xAE
                 | 0xAF
+                | 0xB0..=0xB1
                 | 0xB6
                 | 0xB7
                 | 0xBC
                 | 0xBD
                 | 0xBE
                 | 0xBF
-                | 0xEF => x64_modrm_len(&b[i..])?,
-                0xBA => x64_modrm_len(&b[i..])? + 1,
+                | 0xC1
+                | 0xD0..=0xFE => x64_modrm_len(&b[i..])?,
+                0x70..=0x73 | 0xA4 | 0xAC | 0xBA | 0xC2 | 0xC4..=0xC6 => {
+                    x64_modrm_len(&b[i..])? + 1
+                }
                 _ => return None,
             }
         }
@@ -441,10 +475,12 @@ fn x64_insn_len(b: &[u8]) -> Option<usize> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn is_x64_trampoline_at(w: &[u8], pos: usize) -> bool {
     if pos + 11 < w.len() && w[pos] == 0x48 {
-        if w[pos + 1] == 0xB8 && w[pos + 10] == 0xFF && (w[pos + 11] == 0xE0 || w[pos + 11] == 0xD0) {
+        if w[pos + 1] == 0xB8 && w[pos + 10] == 0xFF && (w[pos + 11] == 0xE0 || w[pos + 11] == 0xD0)
+        {
             return true;
         }
-        if w[pos + 1] == 0xB9 && w[pos + 10] == 0xFF && (w[pos + 11] == 0xE1 || w[pos + 11] == 0xD1) {
+        if w[pos + 1] == 0xB9 && w[pos + 10] == 0xFF && (w[pos + 11] == 0xE1 || w[pos + 11] == 0xD1)
+        {
             return true;
         }
     }
@@ -497,26 +533,37 @@ unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -
         }
     }
 
+    let has_endbr64 = win_len >= 4
+        && w[0] == 0xF3
+        && w[1] == 0x0F
+        && w[2] == 0x1E
+        && (w[3] == 0xFA || w[3] == 0xFB);
+
     let mut pos = 0usize;
     while pos < win_len {
         let b0 = w[pos];
         if b0 == 0xCC
             || (pos + 1 < win_len && b0 == 0xCD && w[pos + 1] == 0x03)
-            || (pos + 1 < win_len && b0 == 0x0F && w[pos + 1] == 0x0B)
-            || (pos + 1 < win_len && b0 == 0xFF && w[pos + 1] == 0x25)
+            || (pos == 0 && pos + 1 < win_len && b0 == 0x0F && w[pos + 1] == 0x0B)
             || is_x64_trampoline_at(w, pos)
             || (pos + 5 < win_len && b0 == 0x68 && w[pos + 5] == 0xC3)
         {
             return true;
+        }
+        if pos + 1 < win_len && b0 == 0xFF && w[pos + 1] == 0x25 {
+            return pos == 0 || (has_endbr64 && pos == 4);
         }
         if b0 == 0xC3 || b0 == 0xC2 || b0 == 0xEB {
             break;
         }
         if b0 == 0xE9 {
             if pos + 4 < win_len {
-                let rel = i32::from_le_bytes([w[pos + 1], w[pos + 2], w[pos + 3], w[pos + 4]])
-                    as isize;
-                let dst = target.wrapping_add(pos).wrapping_add(5).wrapping_add_signed(rel);
+                let rel =
+                    i32::from_le_bytes([w[pos + 1], w[pos + 2], w[pos + 3], w[pos + 4]]) as isize;
+                let dst = target
+                    .wrapping_add(pos)
+                    .wrapping_add(5)
+                    .wrapping_add_signed(rel);
                 if dst < own_start || dst >= own_end {
                     return true;
                 }
@@ -526,10 +573,15 @@ unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -
         match x64_insn_len(&w[pos..]) {
             Some(n) if n > 0 && pos + n <= win_len => pos += n,
             _ => {
-                for j in pos..win_len {
-                    if is_x64_trampoline_at(w, j) {
+                pos += 1;
+                while pos < win_len {
+                    if is_x64_trampoline_at(w, pos)
+                        || (pos + 1 < win_len && w[pos] == 0xCD && w[pos + 1] == 0x03)
+                        || (pos + 5 < win_len && w[pos] == 0x68 && w[pos + 5] == 0xC3)
+                    {
                         return true;
                     }
+                    pos += 1;
                 }
                 break;
             }
@@ -547,17 +599,14 @@ pub fn probe_re_environment() -> u64 {
     let mut mask = 0u64;
 
     unsafe {
-        // 1a. Zero-syscall unhookable KUSER_SHARED_DATA.KdDebuggerEnabled (`0x7FFE02D4`)
-        // Bit 0 = KdDebuggerEnabled, Bit 1 = KdDebuggerNotPresent (0 => attached, 1 => not present?
-        // Actually on Windows KUSER_SHARED_DATA.KdDebuggerEnabled: bit 0 = enabled, bit 1 = present!)
         let kd_ptr = kiwi_obf_macro::obf_u64!(0x7FFE_02D4) as *const u8;
         let kd_byte = core::ptr::read_volatile(kd_ptr);
         if (kd_byte & 0x03) == 0x03 {
             mask |= FLAG_KERNEL_DEBUGGER;
         }
 
-        // 1b. Cross-check via NtQuerySystemInformation(SystemKernelDebuggerInformation = 0x23)
-        type NtQuerySystemInfoFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+        type NtQuerySystemInfoFn =
+            unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
         if let Some(raw) = crate::api_resolver::resolve_export_by_hash(
             crate::mod_hash!("ntdll.dll"),
             crate::api_hash!("NtQuerySystemInformation"),
@@ -587,14 +636,13 @@ pub fn probe_re_environment() -> u64 {
             }
         }
 
-        // 2. Scan own PE `.text` / `.rdata` for PAGE_GUARD memory breakpoints
         let mut own_image_start = 0usize;
         let mut own_image_end = 0usize;
         if let Some(base) = crate::api_resolver::own_image_base() {
             if *base == b'M' && *base.add(1) == b'Z' {
-                let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
-                    base.add(0x3C) as *const [u8; 4],
-                )) as usize;
+                let e_lfanew =
+                    u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4]))
+                        as usize;
                 if (0x40..=0x10_0000).contains(&e_lfanew) {
                     let nt = base.add(e_lfanew);
                     if *nt == b'P'
@@ -602,7 +650,7 @@ pub fn probe_re_environment() -> u64 {
                         && *nt.add(2) == 0
                         && *nt.add(3) == 0
                         && u16::from_le_bytes(core::ptr::read_unaligned(
-                            nt.add(24) as *const [u8; 2],
+                            nt.add(24) as *const [u8; 2]
                         )) == 0x20B
                     {
                         let size_of_image = u32::from_le_bytes(core::ptr::read_unaligned(
@@ -612,11 +660,11 @@ pub fn probe_re_environment() -> u64 {
                         own_image_end = own_image_start.saturating_add(size_of_image);
 
                         let num_sec = (u16::from_le_bytes(core::ptr::read_unaligned(
-                            nt.add(6) as *const [u8; 2],
+                            nt.add(6) as *const [u8; 2]
                         )) as usize)
                             .min(96);
                         let opt_size = u16::from_le_bytes(core::ptr::read_unaligned(
-                            nt.add(20) as *const [u8; 2],
+                            nt.add(20) as *const [u8; 2]
                         )) as usize;
                         let sec_tab = nt.add(24 + opt_size);
                         'sec_loop: for i in 0..num_sec {
@@ -627,7 +675,7 @@ pub fn probe_re_environment() -> u64 {
                                     sec.add(8) as *const [u8; 4],
                                 )) as usize;
                                 let va = u32::from_le_bytes(core::ptr::read_unaligned(
-                                    sec.add(12) as *const [u8; 4],
+                                    sec.add(12) as *const [u8; 4]
                                 )) as usize;
                                 let sec_start = base.add(va) as usize;
                                 let sec_end = sec_start.saturating_add(vsize.max(4096));
@@ -662,7 +710,6 @@ pub fn probe_re_environment() -> u64 {
             }
         }
 
-        // 3. Expanded 12-function critical prologue integrity check (16-byte window + ILT follow)
         let critical_fns: [usize; 12] = [
             crate::verify_ed25519_jwt as *const () as usize,
             crate::verify_action_lease as *const () as usize,

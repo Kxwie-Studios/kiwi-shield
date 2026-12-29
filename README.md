@@ -23,7 +23,9 @@
 
 | Module | Role |
 | :--- | :--- |
-| `api_resolver` | x64 PEB walk (`gs:[0x60]`), `own_image_base()` verification, System32 PEB module inventory, and build-generated polymorphic export hash resolver with Windows API-set & `#ordinal` forwarder handling (`mod_hash!`, `api_hash!`), avoiding static security-API IAT imports and standard FNV-1a signatures. |
+| `api_resolver` | x64 PEB walk (`gs:[0x60]`), `own_module_base()` / `own_module_path()` DLL- and EXE-safe module discovery, System32 PEB module inventory, and build-generated polymorphic export hash resolver with Windows API-set & `#ordinal` forwarder handling (`mod_hash!`, `api_hash!`), avoiding static security-API IAT imports and standard FNV-1a signatures. |
+| `syscall` | Indirect x86_64 syscall dispatcher extracting clean SSNs from on-disk `%SystemRoot%\System32\ntdll.dll` and jumping through a verified `syscall; ret` gadget inside mapped `ntdll.dll` for `NtQueryInformationProcess`, `NtSetInformationThread`, and `NtQueryInformationThread`. |
+| `pe_sealer` & `kiwi-shield-seal` | Library + standalone CLI sealing PE32+ executables with an authenticated `.kwsec` vault section and Ed25519-signed v2 integrity trailer (`seal`, `verify`, `keygen`, `self-probe`). |
 | `anti_debug` | Tiered hard-tamper and soft-telemetry detection: PEB `BeingDebugged` / `NtGlobalFlag` / `ProcessHeap` debug flags, zero-syscall `KUSER_SHARED_DATA` checks (`KdDebuggerEnabled` + `InterruptTime` vs QPC SpeedHack cross-check), `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess` (`DebugPort`/`DebugFlags`/`DebugObjectHandle` with ScyllaHide guard), multi-thread hardware breakpoints (`DR0`–`DR3`), full `.text`/`.rdata` RWX page scan, suspicious DLL/process/window/parent/Frida thread checks, and multi-sample RDTSC/QPC drift. |
 | `anti_re` | Kernel debugger check (`NtQuerySystemInformation(0x23)`), process instrumentation callback telemetry, thread start-address `MEM_IMAGE` backing scan, `.text`/`.rdata` `PAGE_GUARD` scan, and 16-byte critical function prologue hook detection. |
 | `monitor_guard` | Zero-IAT detection of active capture/instrumentation tools (`procmon`, `regshot`, `x64dbg`, `frida`, API monitors) across compile-time hashed processes, obfuscated windows/DOS devices (`QueryDosDeviceW`), loaded kernel drivers, localhost MITM proxy telemetry, and aligned ETW registry trace denylist (`QueryAllTracesW`). |
@@ -42,7 +44,15 @@ Add `kiwi-shield` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.4.0" }
+kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v1.5.0" }
+```
+
+### Sealing a Windows PE32+ executable (`kiwi-shield-seal`)
+
+```powershell
+kiwi-shield-seal keygen --out .\keys
+kiwi-shield-seal seal .\target\release\app.exe --out .\dist\app-sealed.exe --key-file .\keys\release.sk.hex
+kiwi-shield-seal verify .\dist\app-sealed.exe --pubkey (Get-Content .\keys\release.pk.hex)
 ```
 
 ### Initializing the runtime and attesting execution

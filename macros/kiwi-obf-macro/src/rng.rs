@@ -17,8 +17,6 @@ fn next_callsite_seq(domain: &str, context: &[u8], line: usize, col: usize) -> u
     seq
 }
 
-/// Lazily initialized per-process random root key used ONLY when neither
-/// `KIWI_SHIELD_BUILD_SECRET`, `KIWI_SHIELD_BUILD_SEED`, nor `KIWI_OBF_SEED` is set.
 static PROCESS_ENTROPY: OnceLock<[u64; 4]> = OnceLock::new();
 
 #[inline]
@@ -39,7 +37,6 @@ fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v2 = v2.rotate_left(32);
 }
 
-/// Deterministic, dependency-free SipHash-2-4 implementation used for seed derivation.
 struct SipHash24 {
     v0: u64,
     v1: u64,
@@ -132,8 +129,6 @@ fn process_entropy_words() -> [u64; 4] {
     })
 }
 
-/// Cryptographically strong, zero-dependency ChaCha12-based PRNG seeded via
-/// deterministic SipHash-2-4 key derivation.
 pub struct MacroRng {
     key: [u32; 8],
     nonce: [u32; 3],
@@ -171,9 +166,6 @@ impl MacroRng {
         build_seed: Option<&str>,
         obf_seed: Option<&str>,
     ) -> Self {
-        // Derive 44 bytes (32-byte ChaCha key + 12-byte nonce) using 6 independent
-        // keyed SipHash-2-4 invocations. When any explicit seed/secret env var is set,
-        // derivation is 100% deterministic and reproducible across builds/machines.
         let mut words = [0u64; 6];
         for (lane, slot) in words.iter_mut().enumerate() {
             let k0 = 0x243F_6A88_85A3_08D3_u64
@@ -379,7 +371,6 @@ mod tests {
             assert_eq!(a.next_u64(), b.next_u64());
         }
 
-        // Changing seed or fallback obf_seed changes output stream completely.
         let mut c = MacroRng::for_callsite_with_inputs(
             "obf_bytes",
             b"secret",

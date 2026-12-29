@@ -13,7 +13,6 @@ fn callsite_loc() -> (usize, usize) {
     (span.line(), span.column())
 }
 
-/// 64-bit FNV-1a ASCII case-insensitive module hash (matches `kiwi-shield` ASCII lowering).
 pub fn expand_mod_hash(input: TokenStream) -> TokenStream {
     let lit = syn::parse_macro_input!(input as LitStr);
     let s = lit.value();
@@ -28,7 +27,6 @@ pub fn expand_mod_hash(input: TokenStream) -> TokenStream {
     TokenStream::from(quote! { #h })
 }
 
-/// 64-bit FNV-1a exact-case API export hash.
 pub fn expand_api_hash(input: TokenStream) -> TokenStream {
     let lit = syn::parse_macro_input!(input as LitStr);
     let s = lit.value();
@@ -107,8 +105,6 @@ impl Parse for ObfBytesInput {
     }
 }
 
-/// Shared compile-time 2-round rolling CBC+ARX byte encryption emitter.
-/// Emits a zero-`unsafe`, stack-decoded `[u8; N]` expression guarded by `black_box`.
 fn emit_encrypted_u8_array(domain: &str, plain: &[u8]) -> proc_macro2::TokenStream {
     let n = plain.len();
     if n == 0 {
@@ -132,14 +128,12 @@ fn emit_encrypted_u8_array(domain: &str, plain: &[u8]) -> proc_macro2::TokenStre
     let r2 = rng.next_range(1, 7);
     let fb_rot = rng.next_range(1, 7);
 
-    // 2-round rolling CBC keystream encryption
     let mut state = key;
     let mut prev: u8 = ((key >> 11) & 0xFF) as u8;
     let mut cipher = Vec::with_capacity(n);
 
     for (idx, &p) in plain.iter().enumerate() {
-        let mut z = state
-            .wrapping_add((idx as u64).wrapping_mul(weyl))
+        let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
             ^ (prev as u64).wrapping_mul(fb_mul);
         z = (z ^ (z >> 29)).wrapping_mul(mul_a);
         z = (z ^ (z >> 27)).wrapping_mul(mul_b);
@@ -148,9 +142,8 @@ fn emit_encrypted_u8_array(domain: &str, plain: &[u8]) -> proc_macro2::TokenStre
         let k1 = (state & 0xFF) as u8;
         let k2 = ((state >> 24) & 0xFF) as u8;
 
-        // Round 1: rot_left(r1) -> wrapping_add(k1) -> xor(prev.rotl(fb_rot))
         let mid = p.rotate_left(r1).wrapping_add(k1) ^ prev.rotate_left(fb_rot);
-        // Round 2: rot_left(r2) -> xor(k2) -> wrapping_add(k1 ^ prev)
+
         let c = (mid.rotate_left(r2) ^ k2).wrapping_add(k1 ^ prev);
         cipher.push(c);
         prev = c;
@@ -244,8 +237,7 @@ pub fn expand_obf_wstr(input: TokenStream) -> TokenStream {
     let mut cipher = Vec::with_capacity(n);
 
     for (idx, &u) in units.iter().enumerate() {
-        let mut z = state
-            .wrapping_add((idx as u64).wrapping_mul(weyl))
+        let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
             ^ (prev as u64).wrapping_mul(fb_mul);
         z = (z ^ (z >> 29)).wrapping_mul(mul_a);
         z = (z ^ (z >> 27)).wrapping_mul(mul_b);
@@ -302,7 +294,12 @@ fn parse_const_u32(expr: &Expr) -> syn::Result<u32> {
             lit: Lit::Int(li), ..
         }) => li.base10_parse::<u32>(),
         Expr::Path(ep) => {
-            let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
             match segs.as_slice() {
                 [t, c] if t == "u32" && c == "MAX" => Ok(u32::MAX),
                 [t, c] if t == "u32" && c == "MIN" => Ok(u32::MIN),
@@ -329,7 +326,12 @@ fn parse_const_u64(expr: &Expr) -> syn::Result<u64> {
             lit: Lit::Int(li), ..
         }) => li.base10_parse::<u64>(),
         Expr::Path(ep) => {
-            let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
             match segs.as_slice() {
                 [t, c] if t == "u64" && c == "MAX" => Ok(u64::MAX),
                 [t, c] if t == "u64" && c == "MIN" => Ok(u64::MIN),
@@ -531,5 +533,3 @@ pub fn expand_obf_opaque_false(input: TokenStream) -> TokenStream {
         }
     })
 }
-
-

@@ -258,7 +258,6 @@ fn main() {
         }
     };
 
-    // Split attest key across 3 non-adjacent, per-byte affine+XOR shares
     let attest_rot = rng.next_range(1, 7);
     let attest_step = rng.next_u8() | 1;
     let attest_affine = (rng.next_u8() | 1).max(3);
@@ -270,7 +269,7 @@ fn main() {
     for (i, slot) in perm.iter_mut().enumerate() {
         *slot = i;
     }
-    // Fisher-Yates shuffle of share storage order so shares are scattered
+
     for i in (1..32).rev() {
         let j = (rng.next_u64() as usize) % (i + 1);
         perm.swap(i, j);
@@ -283,9 +282,7 @@ fn main() {
         let step = (i as u8)
             .wrapping_mul(attest_step)
             .wrapping_add(attest_affine);
-        masked[p] = attest_raw[i]
-            .rotate_left(attest_rot)
-            .wrapping_add(step)
+        masked[p] = attest_raw[i].rotate_left(attest_rot).wrapping_add(step)
             ^ pad_a[p]
             ^ pad_b[p]
             ^ pad_c[p];

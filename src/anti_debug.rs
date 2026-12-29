@@ -25,8 +25,6 @@ pub const FLAG_VAULT_TAMPER: u64 = 1 << 24;
 
 static CONSECUTIVE_TIMING_SPIKES: AtomicU32 = AtomicU32::new(0);
 
-/// Hides the calling thread from user-mode debuggers (`ThreadHideFromDebugger = 0x11`)
-/// and verifies against ScyllaHide fake-success hooks via a bogus-length probe + query-back.
 #[cfg(windows)]
 pub fn hide_current_thread_from_debugger() -> bool {
     #[cfg(debug_assertions)]
@@ -39,38 +37,60 @@ pub fn hide_current_thread_from_debugger() -> bool {
         use core::ffi::c_void;
         use windows::Win32::System::Threading::GetCurrentThread;
 
-        type NtSetInfoThreadFn = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+        type NtSetInfoThreadFn =
+            unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
         type NtQueryInfoThreadFn =
             unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
 
         let class_hide = kiwi_obf_macro::obf_u32!(0x11);
-        let Some(raw_set) = crate::api_resolver::resolve_export_by_hash(
-            crate::mod_hash!("ntdll.dll"),
-            crate::api_hash!("NtSetInformationThread"),
-        ) else {
-            return false;
-        };
-        let set_fn: NtSetInfoThreadFn = core::mem::transmute(raw_set);
         let cur = GetCurrentThread().0;
 
-        // Bogus-length anti-ScyllaHide probe: real Windows MUST reject len=1 with STATUS_INFO_LENGTH_MISMATCH
+        let call_set = |buf: *const c_void, len: u32| -> Option<i32> {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(st) =
+                crate::syscall::indirect_nt_set_information_thread(cur, class_hide, buf, len)
+            {
+                return Some(st);
+            }
+            let raw_set = crate::api_resolver::resolve_export_by_hash(
+                crate::mod_hash!("ntdll.dll"),
+                crate::api_hash!("NtSetInformationThread"),
+            )?;
+            let set_fn: NtSetInfoThreadFn = core::mem::transmute(raw_set);
+            Some(set_fn(cur, class_hide, buf, len))
+        };
+
         let bogus: u8 = 0;
-        if set_fn(cur, class_hide, (&bogus as *const u8).cast(), 1) == 0 {
+        if call_set((&bogus as *const u8).cast(), 1) == Some(0) {
             return false;
         }
 
-        if set_fn(cur, class_hide, core::ptr::null(), 0) != 0 {
+        if call_set(core::ptr::null(), 0) != Some(0) {
             return false;
         }
 
-        // Cross-check via NtQueryInformationThread(ThreadHideFromDebugger = 0x11)
-        if let Some(raw_qry) = crate::api_resolver::resolve_export_by_hash(
+        let mut is_hidden: u8 = 0;
+        let mut ret_len: u32 = 0;
+        #[cfg(target_arch = "x86_64")]
+        let qry_res = crate::syscall::indirect_nt_query_information_thread(
+            cur,
+            class_hide,
+            (&mut is_hidden as *mut u8).cast(),
+            1,
+            &mut ret_len,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let qry_res: Option<i32> = None;
+
+        if let Some(st) = qry_res {
+            if st == 0 {
+                return is_hidden != 0;
+            }
+        } else if let Some(raw_qry) = crate::api_resolver::resolve_export_by_hash(
             crate::mod_hash!("ntdll.dll"),
             crate::api_hash!("NtQueryInformationThread"),
         ) {
             let qry_fn: NtQueryInfoThreadFn = core::mem::transmute(raw_qry);
-            let mut is_hidden: u8 = 0;
-            let mut ret_len: u32 = 0;
             if qry_fn(
                 cur,
                 class_hide,
@@ -106,9 +126,9 @@ pub fn check_text_page_rwx_tamper() -> bool {
         if *base != b'M' || *base.add(1) != b'Z' {
             return false;
         }
-        let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
-            base.add(0x3C) as *const [u8; 4],
-        )) as usize;
+        let e_lfanew =
+            u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4]))
+                as usize;
         if !(0x40..=0x10_0000).contains(&e_lfanew) {
             return false;
         }
@@ -164,7 +184,7 @@ pub fn check_text_page_rwx_tamper() -> bool {
                     if sz == 0 || mbi.RegionSize == 0 {
                         break;
                     }
-                    // Mask low 8 bits so PAGE_GUARD/PAGE_NOCACHE/PAGE_WRITECOMBINE cannot hide RWX
+
                     let base_prot = mbi.Protect.0 & 0xFF;
                     if base_prot == PAGE_EXECUTE_READWRITE.0
                         || base_prot == PAGE_EXECUTE_WRITECOPY.0
@@ -173,9 +193,8 @@ pub fn check_text_page_rwx_tamper() -> bool {
                     {
                         return true;
                     }
-                    // `.rdata` must NEVER be executable
-                    if is_rdata
-                        && (base_prot == PAGE_EXECUTE.0 || base_prot == PAGE_EXECUTE_READ.0)
+
+                    if is_rdata && (base_prot == PAGE_EXECUTE.0 || base_prot == PAGE_EXECUTE_READ.0)
                     {
                         return true;
                     }
@@ -241,7 +260,6 @@ fn scan_process_categories() -> (bool, bool) {
     type CreateSnapFn = unsafe extern "system" fn(u32, u32) -> *mut c_void;
     type Proc32Fn = unsafe extern "system" fn(*mut c_void, *mut PROCESSENTRY32W) -> i32;
 
-    // Compile-time hashed process signatures (zero plaintext RE tool strings in .rdata!)
     let hard_hashes: [u64; 14] = [
         crate::mod_hash!("x64dbg.exe"),
         crate::mod_hash!("x32dbg.exe"),
@@ -392,8 +410,6 @@ pub fn scan_mitm_env_vars() -> bool {
     vars.iter().any(|k| std::env::var_os(k.as_str()).is_some())
 }
 
-/// Reads kernel-maintained `KUSER_SHARED_DATA.InterruptTime` (100ns units at `0x7FFE0008`)
-/// using the standard torn-read retry loop. Cannot be hooked from user mode.
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe fn read_kuser_interrupt_time_100ns() -> u64 {
     let base = kiwi_obf_macro::obf_u64!(0x7FFE_0008) as usize;
@@ -410,9 +426,7 @@ unsafe fn read_kuser_interrupt_time_100ns() -> u64 {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn probe_timing_anomaly_soft() -> u64 {
-    use windows::Win32::System::Performance::{
-        QueryPerformanceCounter, QueryPerformanceFrequency,
-    };
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
     unsafe {
         let mut freq = 0i64;
@@ -439,7 +453,7 @@ fn probe_timing_anomaly_soft() -> u64 {
         }
         if freq > 0 {
             let elapsed_ms = ((q1 - q0).max(0) as u128 * 1000) / (freq as u128);
-            // Raised to 50ms to prevent false positives during heavy gaming/shader-compile preemption
+
             if elapsed_ms > 50 {
                 raw_flags |= FLAG_TIMING_DRIFT;
             }
@@ -474,7 +488,7 @@ unsafe fn scan_all_threads_hardware_breakpoints() -> bool {
     use core::ffi::c_void;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FLAGS};
-    use windows::Win32::System::Diagnostics::ToolHelp::{THREADENTRY32, TH32CS_SNAPTHREAD};
+    use windows::Win32::System::Diagnostics::ToolHelp::{TH32CS_SNAPTHREAD, THREADENTRY32};
     use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThread};
 
     type NtGetCtxFn = unsafe extern "system" fn(*mut c_void, *mut CONTEXT) -> i32;
@@ -498,7 +512,6 @@ unsafe fn scan_all_threads_hardware_breakpoints() -> bool {
         return true;
     }
 
-    // Scan sibling process threads (catches hardware breakpoints on UI / IPC / Tokio threads!)
     type CreateSnapFn = unsafe extern "system" fn(u32, u32) -> *mut c_void;
     type Thread32Fn = unsafe extern "system" fn(*mut c_void, *mut THREADENTRY32) -> i32;
     type OpenThreadFn = unsafe extern "system" fn(u32, i32, u32) -> *mut c_void;
@@ -537,7 +550,6 @@ unsafe fn scan_all_threads_hardware_breakpoints() -> bool {
             if t_first(snap, &mut te) != 0 {
                 loop {
                     if te.th32OwnerProcessID == my_pid {
-                        // THREAD_GET_CONTEXT (0x0008) — no SuspendThread needed!
                         let th = open_thread(0x0008, 0, te.th32ThreadID);
                         if !th.is_null() {
                             let hit = check_handle(th);
@@ -591,8 +603,6 @@ pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
-    // Generic inline hooks (AV/EDR/game overlays) are reported via probe_soft_telemetry_flags()
-    // rather than hard-blocking clean machines.
     let mut mask = 0u64;
 
     unsafe {
@@ -611,9 +621,8 @@ pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
                     mask |= FLAG_PEB_NT_GLOBAL_FLAG;
                 }
 
-                let os_major = u32::from_le_bytes(core::ptr::read_unaligned(
-                    peb.add(0x118) as *const [u8; 4],
-                ));
+                let os_major =
+                    u32::from_le_bytes(core::ptr::read_unaligned(peb.add(0x118) as *const [u8; 4]));
                 if os_major >= 6 {
                     let proc_heap = core::ptr::read_unaligned(peb.add(0x30) as *const *const u8);
                     if !proc_heap.is_null() {
@@ -628,7 +637,8 @@ pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
                             let h_force = u32::from_le_bytes(core::ptr::read_unaligned(
                                 proc_heap.add(0x74) as *const [u8; 4],
                             ));
-                            if (h_flags & DEBUG_HEAP_BITS) != 0 || (h_force & DEBUG_HEAP_BITS) != 0 {
+                            if (h_flags & DEBUG_HEAP_BITS) != 0 || (h_force & DEBUG_HEAP_BITS) != 0
+                            {
                                 mask |= FLAG_HEAP_DEBUG_FLAG;
                             }
                         }
@@ -651,53 +661,59 @@ pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
 
         type NtQueryInfoFn =
             unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
-        if let Some(raw_fn) = crate::api_resolver::resolve_export_by_hash(
+        let nt_query_fallback: Option<NtQueryInfoFn> = crate::api_resolver::resolve_export_by_hash(
             crate::mod_hash!("ntdll.dll"),
             crate::api_hash!("NtQueryInformationProcess"),
+        )
+        .map(|raw_fn| core::mem::transmute(raw_fn));
+
+        let call_qip = |cls: u32, buf: *mut c_void, len: u32, out_len: *mut u32| -> Option<i32> {
+            let proc_h = GetCurrentProcess().0;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(st) = crate::syscall::indirect_nt_query_information_process(
+                proc_h, cls, buf, len, out_len,
+            ) {
+                return Some(st);
+            }
+            nt_query_fallback.map(|f| f(proc_h, cls, buf, len, out_len))
+        };
+
+        let mut ret_len: u32 = 0;
+
+        let cls_port = kiwi_obf_macro::obf_u32!(0x07);
+        let mut debug_port: usize = 0;
+        if call_qip(
+            cls_port,
+            (&mut debug_port as *mut usize).cast(),
+            core::mem::size_of::<usize>() as u32,
+            &mut ret_len,
+        ) == Some(0)
+            && debug_port != 0
+        {
+            mask |= FLAG_NT_DEBUG_PORT;
+        }
+
+        let cls_flags = kiwi_obf_macro::obf_u32!(0x1F);
+        let mut debug_flags: u32 = 1;
+        if call_qip(
+            cls_flags,
+            (&mut debug_flags as *mut u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        ) == Some(0)
+            && debug_flags == 0
+        {
+            mask |= FLAG_NT_DEBUG_FLAGS;
+        }
+
+        let cls_obj = kiwi_obf_macro::obf_u32!(0x1E);
+        let mut dbg_obj: usize = 0;
+        if let Some(st_obj) = call_qip(
+            cls_obj,
+            (&mut dbg_obj as *mut usize).cast(),
+            core::mem::size_of::<usize>() as u32,
+            &mut ret_len,
         ) {
-            let nt_query: NtQueryInfoFn = core::mem::transmute(raw_fn);
-            let mut ret_len: u32 = 0;
-
-            let cls_port = kiwi_obf_macro::obf_u32!(0x07);
-            let mut debug_port: usize = 0;
-            if nt_query(
-                GetCurrentProcess().0,
-                cls_port,
-                (&mut debug_port as *mut usize).cast(),
-                core::mem::size_of::<usize>() as u32,
-                &mut ret_len,
-            ) == 0
-                && debug_port != 0
-            {
-                mask |= FLAG_NT_DEBUG_PORT;
-            }
-
-            let cls_flags = kiwi_obf_macro::obf_u32!(0x1F);
-            let mut debug_flags: u32 = 1;
-            if nt_query(
-                GetCurrentProcess().0,
-                cls_flags,
-                (&mut debug_flags as *mut u32).cast(),
-                core::mem::size_of::<u32>() as u32,
-                &mut ret_len,
-            ) == 0
-                && debug_flags == 0
-            {
-                mask |= FLAG_NT_DEBUG_FLAGS;
-            }
-
-            let cls_obj = kiwi_obf_macro::obf_u32!(0x1E);
-            let mut dbg_obj: usize = 0;
-            let st_obj = nt_query(
-                GetCurrentProcess().0,
-                cls_obj,
-                (&mut dbg_obj as *mut usize).cast(),
-                core::mem::size_of::<usize>() as u32,
-                &mut ret_len,
-            );
-            // Real Windows returns STATUS_PORT_NOT_SET (0xC0000353) when no debugger is attached!
-            // If status == 0, either a live debug object handle was returned (close it to avoid leak!)
-            // or a naive ScyllaHide hook faked STATUS_SUCCESS with dbg_obj == 0.
             if st_obj == 0 {
                 if dbg_obj != 0 {
                     let _ = CloseHandle(HANDLE(dbg_obj as *mut c_void));

@@ -184,11 +184,11 @@ fn kiwi_obf_statement_flattening_preserves_exact_order_and_early_return() {
     let mut trace_normal = Vec::new();
     let res_normal = multi_stmt_ordered_pipeline(5, &mut trace_normal);
     assert_eq!(trace_normal, vec![1, 2, 3, 4, 5]);
-    // a = 15, b = 45 + 7 = 52, c = 52 ^ 0x5A = 110, c + a = 125
+
     assert_eq!(res_normal, ((52u32 ^ 0x5A) + 15));
 
     let mut trace_early = Vec::new();
-    // seed = 0 -> a = 10 -> b = 30 + 7 = 37 -> early return 777
+
     let res_early = multi_stmt_ordered_pipeline(0, &mut trace_early);
     assert_eq!(trace_early, vec![1, 2, 3, 99]);
     assert_eq!(res_early, 777);
@@ -311,8 +311,6 @@ fn obf_u32_and_obf_u64_reconstruct_all_boundary_values() {
 
 #[test]
 fn obf_opaque_predicates_always_evaluate_correctly() {
-    // Exercise many distinct callsite expansions (covering all 8 predicate variants
-    // as well as repeated invocations inside a single macro_rules! line).
     macro_rules! check_batch {
         () => {{
             assert!(obf_opaque_true!());
@@ -365,5 +363,8 @@ fn strict_flattened_with_use_item(a: u32, b: u32) -> u32 {
 #[test]
 fn kiwi_obf_handles_borrowing_copied_and_strict_with_items() {
     assert_eq!(borrowed_iter_copied_compiles_cleanly(vec![10, 20, 12]), 42);
-    assert_eq!(strict_flattened_with_use_item(5, 7), (12u32.rotate_left(3)) ^ 0x55AA);
+    assert_eq!(
+        strict_flattened_with_use_item(5, 7),
+        (12u32.rotate_left(3)) ^ 0x55AA
+    );
 }

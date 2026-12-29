@@ -73,7 +73,6 @@ fn scan_capture_processes(report: &mut MonitorGuardReport) {
     type CreateSnapFn = unsafe extern "system" fn(u32, u32) -> *mut c_void;
     type Proc32Fn = unsafe extern "system" fn(*mut c_void, *mut PROCESSENTRY32W) -> i32;
 
-    // All tool names are compile-time hashed (zero plaintext tool strings in .rdata!)
     let monitor_hashes: [u64; 29] = [
         crate::mod_hash!("procmon.exe"),
         crate::mod_hash!("procmon64.exe"),
@@ -298,8 +297,8 @@ fn scan_capture_drivers(report: &mut MonitorGuardReport) {
             if len == 0 {
                 continue;
             }
-            let base = String::from_utf16_lossy(&name_buf[..len.min(name_buf.len())])
-                .to_ascii_lowercase();
+            let base =
+                String::from_utf16_lossy(&name_buf[..len.min(name_buf.len())]).to_ascii_lowercase();
             let h = crate::api_resolver::hash_module_name(base.as_bytes(), salt);
             let is_hard = hard_driver_hashes.contains(&h)
                 || (base.ends_with(sfx_sys.as_str())
@@ -314,15 +313,12 @@ fn scan_capture_drivers(report: &mut MonitorGuardReport) {
                     report.detected_tools.push(tag);
                 }
             } else if soft_driver_hashes.contains(&h) {
-                // Defensive Sysmon installations are soft telemetry so dev/power-user PCs are not falsely blocked
                 report.soft_flags |= MONITOR_FLAG_DRIVER;
             }
         }
     }
 }
 
-/// Passive read-only `QueryDosDeviceW` check for symbolic links exposed by known capture /
-/// kernel RE drivers (catches renamed binaries even when driver enumeration is restricted).
 #[cfg(windows)]
 #[kiwi_obf_macro::kiwi_obf]
 fn scan_capture_dos_devices(report: &mut MonitorGuardReport) {
@@ -355,7 +351,11 @@ fn scan_capture_dos_devices(report: &mut MonitorGuardReport) {
 
         let mut target_buf = [0u16; 260];
         for (sym_w, id) in symlinks {
-            let written = query_dos(sym_w.as_ptr(), target_buf.as_mut_ptr(), target_buf.len() as u32);
+            let written = query_dos(
+                sym_w.as_ptr(),
+                target_buf.as_mut_ptr(),
+                target_buf.len() as u32,
+            );
             let exists = written > 0
                 || windows::Win32::Foundation::GetLastError()
                     == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
@@ -417,8 +417,6 @@ fn scan_registry_etw_sessions(report: &mut MonitorGuardReport) {
     const STR_BUF_BYTES: usize = 512;
     const EVENT_TRACE_FLAG_REGISTRY: u32 = 0x0002_0000;
 
-    // Known capture-session denylist (eliminates false positives on Defender/Bitdefender/Kaspersky/
-    // Malwarebytes/ESET/Win11 PerfDiag/GameBar ETW sessions while catching real capture tools!)
     let s0 = crate::obf_str!("procmon");
     let s1 = crate::obf_str!("silketw");
     let s2 = crate::obf_str!("regmon");
@@ -469,7 +467,6 @@ fn scan_registry_etw_sessions(report: &mut MonitorGuardReport) {
         };
         let query_all: QueryAllTracesWFn = core::mem::transmute(raw);
 
-        // Allocate `Vec<u64>` per entry to guarantee 8-byte alignment for `EventTraceProperties` (no UB!)
         let prop_size = core::mem::size_of::<EventTraceProperties>() + STR_BUF_BYTES * 2;
         let prop_u64s = prop_size.div_ceil(core::mem::size_of::<u64>());
         let aligned_prop_bytes = prop_u64s * core::mem::size_of::<u64>();
@@ -535,19 +532,16 @@ fn scan_registry_etw_sessions(report: &mut MonitorGuardReport) {
     }
 }
 
-/// Passive soft-telemetry check for Windows Internet Settings localhost MITM proxies
-/// (Fiddler `:8888`, Charles `:8888`, mitmproxy/Burp `:8080`, Proxyman `:9090`).
 #[cfg(windows)]
 fn scan_local_mitm_proxy_soft(report: &mut MonitorGuardReport) {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-        REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_SZ, REG_VALUE_TYPE,
     };
 
-    let subkey_w = crate::obf_wstr!(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
-    );
+    let subkey_w =
+        crate::obf_wstr!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
     let enable_w = crate::obf_wstr!("ProxyEnable");
     let server_w = crate::obf_wstr!("ProxyServer");
 
@@ -617,6 +611,10 @@ mod tests {
     fn monitor_guard_runs_cleanly() {
         let rep = check_active_monitors(false);
         assert!(!rep.blocked);
-        assert_eq!(rep.flags, 0, "unexpected capture tool flags on dev machine: {:?}", rep.detected_tools);
+        assert_eq!(
+            rep.flags, 0,
+            "unexpected capture tool flags on dev machine: {:?}",
+            rep.detected_tools
+        );
     }
 }

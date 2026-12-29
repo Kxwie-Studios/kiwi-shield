@@ -109,7 +109,7 @@ pub fn verify_dpop_proof(
     if proof.jwk.kty != "EC" || proof.jwk.crv != "P-256" {
         return false;
     }
-    // Prevent canonical transcript delimiter injection
+
     if method.contains('|')
         || path.contains('|')
         || proof.nonce.is_empty()
@@ -167,15 +167,8 @@ pub fn verify_dpop_proof(
             return false;
         }
         let mut hkey = BCRYPT_KEY_HANDLE::default();
-        let imported = BCryptImportKeyPair(
-            halg,
-            None,
-            BCRYPT_ECCPUBLIC_BLOB,
-            &mut hkey,
-            &blob,
-            0,
-        )
-        .is_ok();
+        let imported =
+            BCryptImportKeyPair(halg, None, BCRYPT_ECCPUBLIC_BLOB, &mut hkey, &blob, 0).is_ok();
         let verified = if imported {
             let ok = BCryptVerifySignature(hkey, None, &digest, &sig, BCRYPT_FLAGS(0)).is_ok();
             let _ = BCryptDestroyKey(hkey);
@@ -231,11 +224,7 @@ impl DeviceIdentityKey {
 
         match Self::init_with_provider(tpm_prov.as_str(), key_name, true) {
             Ok(key) => Ok(key),
-            Err(_) => {
-                // Always fall back cleanly to Microsoft Software KSP when TPM is unavailable,
-                // locked, disabled in BIOS, or returns NTE_DEVICE_NOT_READY / TPM_E_*.
-                Self::init_with_provider(sw_prov.as_str(), key_name, false)
-            }
+            Err(_) => Self::init_with_provider(sw_prov.as_str(), key_name, false),
         }
     }
 
@@ -257,7 +246,6 @@ impl DeviceIdentityKey {
         let key_w: Vec<u16> = key_name.encode_utf16().chain(Some(0)).collect();
 
         unsafe {
-            // RAII handles guard ensures zero handle leaks across every early return path
             let mut guard = CachedCngHandles {
                 hprov: NCRYPT_PROV_HANDLE::default(),
                 hkey: NCRYPT_KEY_HANDLE::default(),
@@ -372,7 +360,6 @@ impl DeviceIdentityKey {
             )
             .map_err(|e| DpopError::ExportError(e.to_string()))?;
 
-            // Validate BCRYPT_ECCKEY_BLOB header: dwMagic == 'ECS1' (0x31534345) & cbKey == 32
             const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345;
             if blob.len() < 72 {
                 return Err(DpopError::ExportError("unexpected ECC blob length".into()));

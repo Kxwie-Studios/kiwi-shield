@@ -30,7 +30,10 @@ fn safe_impl_trait(n: u32) -> impl Iterator<Item = u32> {
 
 #[test]
 fn forbid_unsafe_code_compatibility() {
-    assert_eq!(safe_flattened(7, 11), ((18u32 * 5) ^ 0x1337).wrapping_sub(7));
+    assert_eq!(
+        safe_flattened(7, 11),
+        ((18u32 * 5) ^ 0x1337).wrapping_sub(7)
+    );
     assert_eq!(
         safe_heavy_single(0x1122_3344_5566_7788),
         0x1122_3344_5566_7788_u64.rotate_left(13) ^ 0xA5A5_5A5A_1234_5678

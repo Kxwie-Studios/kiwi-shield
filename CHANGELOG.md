@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.5.0
+
+### Added
+- **Indirect syscall dispatcher (`syscall`)**: Resolves clean SSNs directly from on-disk `%SystemRoot%\System32\ntdll.dll` exports and transitions through a verified `syscall; ret` gadget inside mapped `ntdll.dll` for Tier-1 NT anti-debug probes (`NtQueryInformationProcess`, `NtSetInformationThread`, `NtQueryInformationThread`), bypassing in-memory user-mode `ntdll` hooks with a clean fallback.
+- **PE sealer library & CLI (`pe_sealer`, `kiwi-shield-seal`)**: Appends the signed/encrypted `.kwsec` vault section and Ed25519-signed v2 integrity trailer (`KWSIGV2!`) to any PE32+ executable (`seal`, `verify`, `keygen`, `self-probe`), backed by a live spawned-EXE E2E test verifying `.rdata`, `.kwsec`, `.text`, and trailer tamper detection.
+- **Release & formatting workflows**: Added `cargo fmt --all -- --check` to `ci.yml` and `.github/workflows/release.yml` publishing `kiwi-shield-seal-windows-x86_64.exe` and `.sha256` on tag pushes.
+- Upgraded `kiwi-vm` dependency to `v1.5.0`.
+
+### Fixed
+- **DLL vs host-EXE module resolution (`api_resolver::own_module_base`, `own_module_path`)**: Unified module base discovery on `VirtualQuery(own_module_base).AllocationBase` and trailer path lookup on `GetModuleFileNameW`, fixing PE/vault/trailer checks when `kiwi-shield` runs inside a `.dll` rather than the host `.exe`.
+- **Synced x86_64 prologue decoder (`anti_re`)**: Synchronized `x64_insn_len` with `kiwi-vm v1.5.0` and fixed `is_critical_fn_hooked` to treat non-entry `FF 25` jumps as tail-call terminators while still flagging entry and post-`endbr64` detours.
+
+## v1.4.0
+
+### Fixed
+- Fixed `#[kiwi_obf]` unit-return and variable-shadowing edge cases, Windows `ApiSetMap` v6 forwarder resolution, and clean-host false positives.
+- Redesigned crate logo and updated README header.
+
 ## v1.3.0
 
 ### Added

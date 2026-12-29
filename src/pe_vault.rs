@@ -21,7 +21,10 @@ pub enum VaultError {
     #[cfg_attr(debug_assertions, error("Ed25519 vault signature verification failed"))]
     #[cfg_attr(not(debug_assertions), error("v3"))]
     InvalidSignature,
-    #[cfg_attr(debug_assertions, error("AEAD decryption failed due to code integrity mismatch"))]
+    #[cfg_attr(
+        debug_assertions,
+        error("AEAD decryption failed due to code integrity mismatch")
+    )]
     #[cfg_attr(not(debug_assertions), error("v4"))]
     IntegrityKeyMismatch,
 }
@@ -130,7 +133,8 @@ pub fn open_vault_blob(
         .map_err(|_| VaultError::MalformedEnvelope)?;
     let ciphertext = &blob[VAULT_HEADER_LEN..VAULT_HEADER_LEN + ct_len];
 
-    let vk = VerifyingKey::from_bytes(verifying_pubkey).map_err(|_| VaultError::InvalidSignature)?;
+    let vk =
+        VerifyingKey::from_bytes(verifying_pubkey).map_err(|_| VaultError::InvalidSignature)?;
     if vk.is_weak() {
         return Err(VaultError::InvalidSignature);
     }
@@ -164,9 +168,9 @@ pub fn read_live_kwsec_section() -> Option<Vec<u8>> {
         if *base != b'M' || *base.add(1) != b'Z' {
             return None;
         }
-        let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
-            base.add(0x3C) as *const [u8; 4],
-        )) as usize;
+        let e_lfanew =
+            u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4]))
+                as usize;
         if !(0x40..=0x10_0000).contains(&e_lfanew) {
             return None;
         }
@@ -174,9 +178,9 @@ pub fn read_live_kwsec_section() -> Option<Vec<u8>> {
         if *nt != b'P' || *nt.add(1) != b'E' || *nt.add(2) != 0 || *nt.add(3) != 0 {
             return None;
         }
-        let size_of_image = u32::from_le_bytes(core::ptr::read_unaligned(
-            nt.add(24 + 56) as *const [u8; 4],
-        )) as usize;
+        let size_of_image =
+            u32::from_le_bytes(core::ptr::read_unaligned(nt.add(24 + 56) as *const [u8; 4]))
+                as usize;
         let num_sections =
             u16::from_le_bytes(core::ptr::read_unaligned(nt.add(6) as *const [u8; 2])) as usize;
         let opt_hdr_size =
@@ -189,19 +193,18 @@ pub fn read_live_kwsec_section() -> Option<Vec<u8>> {
             let sec = sec_table.add(i * 40);
             let name = core::slice::from_raw_parts(sec, 8);
             if name == &target_name[..] {
-                // Reject duplicate vault section names (section-smuggling defense)
                 if found.is_some() {
                     return None;
                 }
-                let vsize = u32::from_le_bytes(core::ptr::read_unaligned(
-                    sec.add(8) as *const [u8; 4],
-                )) as usize;
-                let va = u32::from_le_bytes(core::ptr::read_unaligned(
-                    sec.add(12) as *const [u8; 4],
-                )) as usize;
-                let rsize = u32::from_le_bytes(core::ptr::read_unaligned(
-                    sec.add(16) as *const [u8; 4],
-                )) as usize;
+                let vsize =
+                    u32::from_le_bytes(core::ptr::read_unaligned(sec.add(8) as *const [u8; 4]))
+                        as usize;
+                let va =
+                    u32::from_le_bytes(core::ptr::read_unaligned(sec.add(12) as *const [u8; 4]))
+                        as usize;
+                let rsize =
+                    u32::from_le_bytes(core::ptr::read_unaligned(sec.add(16) as *const [u8; 4]))
+                        as usize;
                 let len = vsize.min(rsize);
                 if len >= VAULT_HEADER_LEN && va.saturating_add(len) <= size_of_image {
                     found = Some(core::slice::from_raw_parts(base.add(va), len).to_vec());
@@ -254,7 +257,6 @@ mod tests {
         let opened = open_vault_blob(&sealed, &text_h, &rdata_h, &pk).unwrap();
         assert_eq!(&*opened, payload);
 
-        // Zero / weak pubkey must fail closed
         assert!(matches!(
             open_vault_blob(&sealed, &text_h, &rdata_h, &[0u8; 32]),
             Err(VaultError::InvalidSignature)

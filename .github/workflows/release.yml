@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Verify formatting, lints, and release build
+        shell: pwsh
+        run: |
+          $env:KIWI_SHIELD_REQUIRE_SECRET = "1"
+          $env:KIWI_SHIELD_BUILD_SECRET = "release-ci-shield-build-secret-32bytes-min"
+          $env:KIWI_VM_BUILD_SECRET = "release-ci-vm-build-secret-32bytes-min"
+          $env:KIWI_VM_ATTEST_SECRET_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --release
+          cargo build --release --bin kiwi-shield-seal
+
+      - name: Stage artifact and SHA-256
+        shell: pwsh
+        run: |
+          Copy-Item target\release\kiwi-shield-seal.exe kiwi-shield-seal-windows-x86_64.exe
+          $hash = (Get-FileHash kiwi-shield-seal-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  kiwi-shield-seal-windows-x86_64.exe" | Set-Content -NoNewline -Encoding Ascii kiwi-shield-seal-windows-x86_64.exe.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag kiwi-shield-seal-windows-x86_64.exe kiwi-shield-seal-windows-x86_64.exe.sha256 --clobber
+          } else {
+            gh release create $tag kiwi-shield-seal-windows-x86_64.exe kiwi-shield-seal-windows-x86_64.exe.sha256 `
+              --title "kiwi-shield $tag" `
+              --generate-notes
+          }

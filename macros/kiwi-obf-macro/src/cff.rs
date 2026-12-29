@@ -5,9 +5,7 @@ use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote, ToTokens};
 use std::collections::{HashMap, HashSet};
 use syn::parse::{Parse, ParseStream};
-use syn::{
-    Block, Expr, FnArg, ItemFn, Local, Pat, ReturnType, Stmt, Type,
-};
+use syn::{Block, Expr, FnArg, ItemFn, Local, Pat, ReturnType, Stmt, Type};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ObfLevel {
@@ -46,7 +44,6 @@ impl Parse for ObfOptions {
     }
 }
 
-/// Compile-time mirror of a single runtime MBA/ARX accumulator transition step.
 #[derive(Clone, Copy)]
 struct AccStep {
     variant: u8,
@@ -71,12 +68,15 @@ impl AccStep {
 
     fn eval(&self, acc: u64) -> u64 {
         match self.variant {
-            0 => ((acc ^ self.c1).wrapping_add((acc & self.c1) << 1)).rotate_left(self.r1)
-                ^ self.c2,
-            1 => ((acc | self.c1).wrapping_sub(acc & self.c1))
-                .wrapping_mul(self.odd_m)
-                .rotate_right(self.r1)
-                ^ self.c2,
+            0 => {
+                ((acc ^ self.c1).wrapping_add((acc & self.c1) << 1)).rotate_left(self.r1) ^ self.c2
+            }
+            1 => {
+                ((acc | self.c1).wrapping_sub(acc & self.c1))
+                    .wrapping_mul(self.odd_m)
+                    .rotate_right(self.r1)
+                    ^ self.c2
+            }
             _ => (acc.wrapping_mul(self.odd_m).wrapping_add(self.c1) ^ (acc >> self.r2))
                 .rotate_left(self.r1),
         }
@@ -115,7 +115,6 @@ impl AccStep {
     }
 }
 
-/// Rolling state-masking cipher configuration shared across a function's CFG loops.
 struct MaskConfig {
     mask_rot: u32,
     mask_mul: u64,
@@ -166,7 +165,9 @@ impl MaskConfig {
         let state_rot = self.state_rot;
         match self.state_mode {
             0 => quote! { ::core::hint::black_box((__kw_state ^ __kw_ent) ^ __kw_mask) },
-            1 => quote! { ::core::hint::black_box((__kw_state ^ __kw_ent).wrapping_sub(__kw_mask)) },
+            1 => {
+                quote! { ::core::hint::black_box((__kw_state ^ __kw_ent).wrapping_sub(__kw_mask)) }
+            }
             _ => quote! {
                 ::core::hint::black_box((__kw_state ^ __kw_ent).rotate_right(#state_rot) ^ __kw_mask)
             },
@@ -188,10 +189,6 @@ fn emit_split_u64(val: u64, rng: &mut MacroRng) -> TokenStream2 {
         )
     }
 }
-
-// ============================================================================
-// AST Eligibility & Data-Flow Analyzer for Statement-Level CFG Flattening
-// ============================================================================
 
 fn is_primitive_copy_ident(s: &str) -> bool {
     matches!(
@@ -324,18 +321,20 @@ fn expr_contains_forbidden_construct(expr: &Expr) -> bool {
                 || expr_contains_forbidden_construct(&e.right)
         }
         Expr::Block(e) => block_contains_forbidden_construct(&e.block),
-        Expr::Break(e) => e.expr.as_deref().is_some_and(expr_contains_forbidden_construct),
+        Expr::Break(e) => e
+            .expr
+            .as_deref()
+            .is_some_and(expr_contains_forbidden_construct),
         Expr::Call(e) => {
             expr_contains_forbidden_construct(&e.func)
                 || e.args.iter().any(expr_contains_forbidden_construct)
         }
         Expr::Cast(e) => expr_contains_forbidden_construct(&e.expr),
-        Expr::Closure(e) => {
-            e.asyncness.is_some() || expr_contains_forbidden_construct(&e.body)
-        }
+        Expr::Closure(e) => e.asyncness.is_some() || expr_contains_forbidden_construct(&e.body),
         Expr::Field(e) => expr_contains_forbidden_construct(&e.base),
         Expr::ForLoop(e) => {
-            expr_contains_forbidden_construct(&e.expr) || block_contains_forbidden_construct(&e.body)
+            expr_contains_forbidden_construct(&e.expr)
+                || block_contains_forbidden_construct(&e.body)
         }
         Expr::Group(e) => expr_contains_forbidden_construct(&e.expr),
         Expr::If(e) => {
@@ -377,7 +376,10 @@ fn expr_contains_forbidden_construct(expr: &Expr) -> bool {
         Expr::Repeat(e) => {
             expr_contains_forbidden_construct(&e.expr) || expr_contains_forbidden_construct(&e.len)
         }
-        Expr::Return(e) => e.expr.as_deref().is_some_and(expr_contains_forbidden_construct),
+        Expr::Return(e) => e
+            .expr
+            .as_deref()
+            .is_some_and(expr_contains_forbidden_construct),
         Expr::Struct(e) => {
             e.fields
                 .iter()
@@ -393,23 +395,26 @@ fn expr_contains_forbidden_construct(expr: &Expr) -> bool {
             expr_contains_forbidden_construct(&e.cond)
                 || block_contains_forbidden_construct(&e.body)
         }
-        Expr::Const(_) | Expr::Continue(_) | Expr::Infer(_) | Expr::Lit(_) | Expr::Macro(_)
-        | Expr::Path(_) | Expr::Verbatim(_) => false,
+        Expr::Const(_)
+        | Expr::Continue(_)
+        | Expr::Infer(_)
+        | Expr::Lit(_)
+        | Expr::Macro(_)
+        | Expr::Path(_)
+        | Expr::Verbatim(_) => false,
         _ => true,
     }
 }
 
 fn stmt_contains_forbidden_construct(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Local(l) => {
-            l.init.as_ref().is_some_and(|init| {
-                expr_contains_forbidden_construct(&init.expr)
-                    || init
-                        .diverge
-                        .as_ref()
-                        .is_some_and(|(_, d)| expr_contains_forbidden_construct(d))
-            })
-        }
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
+            expr_contains_forbidden_construct(&init.expr)
+                || init
+                    .diverge
+                    .as_ref()
+                    .is_some_and(|(_, d)| expr_contains_forbidden_construct(d))
+        }),
         Stmt::Item(_) => false,
         Stmt::Expr(e, _) => expr_contains_forbidden_construct(e),
         Stmt::Macro(_) => false,
@@ -420,8 +425,6 @@ fn block_contains_forbidden_construct(block: &Block) -> bool {
     block.stmts.iter().any(stmt_contains_forbidden_construct)
 }
 
-/// Checks if an expression might construct an RAII lock/borrow guard whose drop
-/// timing is semantically critical (e.g., `Mutex::lock`, `RwLock::read`, `RefCell::borrow`).
 fn expr_looks_like_raii_guard(expr: &Expr) -> bool {
     match expr {
         Expr::MethodCall(mc) => {
@@ -460,9 +463,6 @@ fn expr_looks_like_raii_guard(expr: &Expr) -> bool {
     }
 }
 
-/// Returns `true` when `expr` is guaranteed by syntax to evaluate to an owned,
-/// non-borrowing value (so binding `let v = expr;` cannot hold a borrow of any
-/// earlier hoisted local or parameter).
 fn expr_guaranteed_owned_value(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(_) => true,
@@ -555,9 +555,10 @@ fn expr_guaranteed_owned_value(expr: &Expr) -> bool {
                 Stmt::Expr(e, None) => expr_guaranteed_owned_value(e),
                 _ => false,
             });
-            let else_ok = ei.else_branch.as_ref().is_some_and(|(_, eb)| {
-                expr_guaranteed_owned_value(eb)
-            });
+            let else_ok = ei
+                .else_branch
+                .as_ref()
+                .is_some_and(|(_, eb)| expr_guaranteed_owned_value(eb));
             then_ok && else_ok
         }
         Expr::Block(eb) => eb.block.stmts.last().is_some_and(|s| match s {
@@ -566,8 +567,12 @@ fn expr_guaranteed_owned_value(expr: &Expr) -> bool {
         }),
         Expr::Call(ec) => {
             if let Expr::Path(ep) = &*ec.func {
-                let segs: Vec<String> =
-                    ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let segs: Vec<String> = ep
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
                 let last = segs.last().map(String::as_str).unwrap_or("");
                 if matches!(
                     last,
@@ -594,9 +599,6 @@ fn expr_guaranteed_owned_value(expr: &Expr) -> bool {
     }
 }
 
-/// Extracts `{ident}` and `{expr:width$}` format-string capture identifiers
-/// from a Rust string literal token so macros like `format!("{name}:{n}")`
-/// never miss hoisted variables.
 fn extract_format_captures(lit_str: &str, out: &mut HashSet<String>) {
     let bytes = lit_str.as_bytes();
     let mut i = 0;
@@ -615,7 +617,7 @@ fn extract_format_captures(lit_str: &str, out: &mut HashSet<String>) {
             if is_valid_rust_ident(name) {
                 out.insert(name.to_string());
             }
-            // Also scan format spec for `$` dynamic width/precision captures (`:width$`, `:.prec$`)
+
             if i < bytes.len() && bytes[i] == b':' {
                 i += 1;
                 let spec_start = i;
@@ -864,7 +866,6 @@ fn collect_expr_free_idents(expr: &Expr, out: &mut HashSet<String>) {
         }
         Expr::Const(_) | Expr::Continue(_) | Expr::Infer(_) | Expr::Lit(_) | Expr::Verbatim(_) => {}
         other => {
-            // Conservative fallback for any exotic expression variant
             collect_macro_tokens_idents(other.to_token_stream(), out);
         }
     }
@@ -892,9 +893,6 @@ fn collect_block_free_idents(block: &Block, out: &mut HashSet<String>) {
     }
 }
 
-/// Checks if an expression contains a plain assignment `v = rhs` to any hoisted
-/// variable where `rhs` either borrows another hoisted variable or overwrites `v`
-/// without reading `v` (which could re-initialize a previously moved value).
 fn expr_has_unsafe_assignment(expr: &Expr, hoisted: &HashSet<String>) -> bool {
     match expr {
         Expr::Assign(a) => {
@@ -904,12 +902,11 @@ fn expr_has_unsafe_assignment(expr: &Expr, hoisted: &HashSet<String>) -> bool {
                     if hoisted.contains(&lhs_name) {
                         let mut rhs_idents = HashSet::new();
                         collect_expr_free_idents(&a.right, &mut rhs_idents);
-                        // Overwriting a hoisted variable without reading it might mean it was
-                        // moved in an earlier state (re-init after move).
+
                         if !rhs_idents.contains(&lhs_name) {
                             return true;
                         }
-                        // Assigning a value derived from another hoisted variable must be owned.
+
                         let touches_other_hoisted = rhs_idents
                             .iter()
                             .any(|id| id != &lhs_name && hoisted.contains(id));
@@ -987,7 +984,7 @@ struct HoistedVar {
     slot_ident: Ident,
     is_mut: bool,
     ty: Option<Type>,
-    /// `None` for hoisted function parameters; `Some(stmt_idx)` for hoisted `let` locals.
+
     decl_stmt: Option<usize>,
     last_use: Option<usize>,
 }
@@ -1029,7 +1026,10 @@ fn extract_simple_local(local: &Local) -> Option<(Option<SimpleLocalBinding>, &E
             if name == "_" || name.starts_with("__kw_") {
                 return None;
             }
-            Some((Some((pi.ident.clone(), pi.mutability.is_some(), None)), &init.expr))
+            Some((
+                Some((pi.ident.clone(), pi.mutability.is_some(), None)),
+                &init.expr,
+            ))
         }
         Pat::Type(pt) => {
             if let Pat::Ident(pi) = &*pt.pat {
@@ -1039,7 +1039,11 @@ fn extract_simple_local(local: &Local) -> Option<(Option<SimpleLocalBinding>, &E
                         return None;
                     }
                     return Some((
-                        Some((pi.ident.clone(), pi.mutability.is_some(), Some((*pt.ty).clone()))),
+                        Some((
+                            pi.ident.clone(),
+                            pi.mutability.is_some(),
+                            Some((*pt.ty).clone()),
+                        )),
                         &init.expr,
                     ));
                 }
@@ -1050,10 +1054,6 @@ fn extract_simple_local(local: &Local) -> Option<(Option<SimpleLocalBinding>, &E
     }
 }
 
-/// Attempts to build a sound statement-level CFG flattening plan for `input`.
-/// Returns `None` whenever the function requires the closure-free fallback wrapper
-/// (`async`, `unsafe`, `-> impl Trait`, elided ref returns, `&mut self`, complex
-/// lifetimes/borrows, `#[cfg]` statements, single-statement bodies, etc.).
 fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
     let sig = &input.sig;
     if sig.asyncness.is_some()
@@ -1064,8 +1064,6 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
         return None;
     }
 
-    // Do not flatten functions returning `impl Trait` or borrowed references (use
-    // our closure-free direct-exec fallback which preserves exact lifetimes & TAIT).
     if let ReturnType::Type(_, ret_ty) = &sig.output {
         if type_contains_ref_or_impl_trait(ret_ty) {
             return None;
@@ -1077,7 +1075,6 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
         return None;
     }
 
-    // Collect function parameters and determine which non-Copy/mut-ref params must be hoisted.
     let mut vars: Vec<HoistedVar> = Vec::new();
     let mut name_to_var: HashMap<String, usize> = HashMap::new();
     let mut all_declared_names: HashSet<String> = HashSet::new();
@@ -1085,8 +1082,6 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
     for arg in &sig.inputs {
         match arg {
             FnArg::Receiver(r) => {
-                // `&self` is `Copy` and safe across all states without hoisting;
-                // by-value `self` or `&mut self` cannot be rebound -> fallback.
                 if r.reference.is_none() || r.mutability.is_some() {
                     return None;
                 }
@@ -1100,17 +1095,19 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
                     return None;
                 }
                 let name = pi.ident.to_string();
-                if name == "_" || name.starts_with("__kw_") || !all_declared_names.insert(name.clone())
+                if name == "_"
+                    || name.starts_with("__kw_")
+                    || !all_declared_names.insert(name.clone())
                 {
                     return None;
                 }
 
-                // Shared refs `&T` and immutable Copy primitives do not move across loop
-                // iterations, so they stay directly in scope across every state!
-                // Mutable Copy parameters are hoisted so locals cannot hold stale borrows across mutations.
-                if pi.mutability.is_some() || (!is_shared_ref_type(&pt.ty) && !is_known_copy_type(&pt.ty)) {
+                if pi.mutability.is_some()
+                    || (!is_shared_ref_type(&pt.ty) && !is_known_copy_type(&pt.ty))
+                {
                     let idx = vars.len();
-                    let slot_ident = format_ident!("__kw_arg_{}_{}", idx, pi.ident, span = Span::mixed_site());
+                    let slot_ident =
+                        format_ident!("__kw_arg_{}_{}", idx, pi.ident, span = Span::mixed_site());
                     vars.push(HoistedVar {
                         ident: pi.ident.clone(),
                         slot_ident,
@@ -1201,11 +1198,9 @@ fn try_plan_statement_flattening(input: &ItemFn) -> Option<FlatPlan> {
                 if let Some((ident, is_mut, ty_opt)) = binding_opt {
                     let name = ident.to_string();
                     if !all_declared_names.insert(name.clone()) {
-                        // Shadowing an existing parameter or local -> fallback
                         return None;
                     }
-                    // Reject locals typed as references (e.g. `let r: &str = ...`) when
-                    // they depend on any hoisted variable, and verify non-borrowing init.
+
                     if let Some(ref t) = ty_opt {
                         if type_contains_ref_or_impl_trait(t)
                             && used_idents.iter().any(|id| name_to_var.contains_key(id))
@@ -1327,10 +1322,6 @@ fn expr_has_attrs(expr: &Expr) -> bool {
     }
 }
 
-// ============================================================================
-// Shuffled CFG Dispatcher Emitter (Flattened + Closure-Free Fallback)
-// ============================================================================
-
 fn emit_decoy_arms(
     decoy_ids: &[u64],
     mask_cfg: &MaskConfig,
@@ -1406,12 +1397,6 @@ fn emit_match_dispatch(
     mask_cfg: &MaskConfig,
     rng: &mut MacroRng,
 ) -> TokenStream2 {
-    // Interleave randomly shuffled pre/post/decoy arms around the statement arms
-    // while preserving relative source order among real statement arms so rustc's
-    // top-to-bottom type inference sees every `__kw_slot_* = Some(...)` initialization
-    // before any `.take()` method call on that slot. Because every arm matches a
-    // unique random 64-bit state ID, LLVM's compiled jump/branch layout is fully
-    // randomized regardless of source order.
     rng.shuffle(&mut shuffled_arms);
     let total = ordered_arms.len() + shuffled_arms.len();
     let mut combined: Vec<(u64, TokenStream2)> = Vec::with_capacity(total);
@@ -1547,7 +1532,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut slot_decls: Vec<TokenStream2> = Vec::new();
     let mut hoisted_item_toks: Vec<TokenStream2> = Vec::new();
 
-    // Entry state -> pre_states[0] -> ... -> first body state
     let first_body_state = rng.next_unique_state(&mut used_states);
     {
         let mut chain = Vec::with_capacity(1 + pre_states.len());
@@ -1606,7 +1590,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
             stmt_states.push(rng.next_unique_state(&mut used_states));
         }
 
-        // In heavy mode, insert opaque MBA guard states between sequential statements.
         let mut guard_states: Vec<Option<u64>> = vec![None; stmt_count];
         if level == ObfLevel::Heavy {
             for slot in guard_states.iter_mut().take(stmt_count.saturating_sub(1)) {
@@ -1624,8 +1607,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
             let cur_state_id = stmt_states[stmt_idx];
             let used_vars = &plan.stmt_used_vars[stmt_idx];
 
-            // Unwrap every hoisted variable used in this statement.
-            // Missing slot (impossible on valid path) diverts into decoy state with zero panic strings.
             let mut take_toks = Vec::with_capacity(used_vars.len());
             let mut put_back_toks = Vec::new();
             for &var_idx in used_vars {
@@ -1651,7 +1632,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                     });
                 }
 
-                // Put back if referenced again in a later statement.
                 if !is_last && var.last_use.is_some_and(|lu| lu > stmt_idx) {
                     put_back_toks.push(quote! {
                         #v_slot = ::core::option::Option::Some(#v_ident);
@@ -1719,7 +1699,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                     loop1_shuffled_arms.push((guard_id, g_trans));
                 }
             } else {
-                // Final statement: compute return value, advance rolling mask/acc for post loop, and `break`.
                 let post_step = AccStep::random(&mut rng);
                 cur_acc = post_step.eval(cur_acc);
                 cur_mask = mask_cfg.step_mask(cur_mask, cur_acc);
@@ -1826,10 +1805,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
     } else {
-        // Closure-free direct-exec hardened CFG arm:
-        // Executes `#orig_block` directly in `first_body_state` and `break`s with the result.
-        // Zero closure boundary -> works seamlessly for `-> impl Trait`, `&self -> &str`,
-        // `&mut self -> &mut str`, `async fn`, `unsafe fn`, early `return`, `?`, and moves!
         let post_step = AccStep::random(&mut rng);
         cur_acc = post_step.eval(cur_acc);
         cur_mask = mask_cfg.step_mask(cur_mask, cur_acc);
@@ -1861,7 +1836,6 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
         &mut rng,
     );
 
-    // Post-execution CFG dispatcher loop (continues the exact rolling acc/mask chain).
     let mut loop2_arms: Vec<(u64, TokenStream2)> = Vec::new();
     for idx in 0..post_states.len() {
         let from_st = post_states[idx];

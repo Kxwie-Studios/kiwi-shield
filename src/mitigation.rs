@@ -26,7 +26,6 @@ pub fn apply_process_mitigations() -> Vec<&'static str> {
             }
         }
 
-        // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000): excludes CWD and PATH from implicit DLL loads
         if let Some(raw) = crate::api_resolver::resolve_export_by_hash(
             crate::mod_hash!("kernel32.dll"),
             crate::api_hash!("SetDefaultDllDirectories"),
@@ -43,7 +42,6 @@ pub fn apply_process_mitigations() -> Vec<&'static str> {
         ) {
             let set_policy: SetProcessMitigationPolicyFn = core::mem::transmute(raw);
 
-            // ProcessExtensionPointDisablePolicy (6)
             let ext = PolicyU32 { flags: 1 };
             if set_policy(
                 6,
@@ -54,7 +52,6 @@ pub fn apply_process_mitigations() -> Vec<&'static str> {
                 applied.push("ExtensionPointDisable");
             }
 
-            // ProcessImageLoadPolicy (10): NoRemoteImages | NoLowMandatoryLabelImages | PreferSystem32Images
             let img = PolicyU32 { flags: 0b111 };
             if set_policy(
                 10,
@@ -65,8 +62,6 @@ pub fn apply_process_mitigations() -> Vec<&'static str> {
                 applied.push("ImageLoadNoRemoteNoLowILPreferSys32");
             }
 
-            // ProcessRedirectionTrustPolicy (16, Windows 11+): EnforceRedirectionTrust = 1
-            // Blocks NTFS junction/symlink redirection hijacks on elevated processes (graceful no-op on Win10)
             let redir = PolicyU32 { flags: 1 };
             if set_policy(
                 16,

@@ -251,8 +251,6 @@ fn read_machine_guid() -> String {
     }
 }
 
-/// Derives the OS system volume serial directly via `GetSystemWindowsDirectoryW`
-/// instead of reading the spoofable `SystemDrive` environment variable.
 #[cfg(windows)]
 fn read_system_volume_serial() -> u32 {
     use windows::core::PCWSTR;
@@ -320,8 +318,7 @@ fn read_cpuid_signature() -> (String, String) {
 
 #[cfg(all(windows, not(target_arch = "x86_64")))]
 fn read_cpuid_signature() -> (String, String) {
-    let id = std::env::var("PROCESSOR_IDENTIFIER")
-        .unwrap_or_else(|_| "Windows-NonX64".into());
+    let id = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "Windows-NonX64".into());
     let rev = std::env::var("PROCESSOR_REVISION").unwrap_or_default();
     let sig = format!("{id}-{rev}");
     (sig, id)

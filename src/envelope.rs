@@ -1,8 +1,8 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 #[cfg(test)]
 use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use ed25519_dalek::{Signature, VerifyingKey};
 use hkdf::Hkdf;
@@ -45,8 +45,7 @@ impl LockedPlaintext {
             VirtualAlloc, VirtualLock, VirtualProtect, MEM_COMMIT, MEM_RESERVE,
             PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
         };
-        if ciphertext_with_tag.len() < 16
-            || ciphertext_with_tag.len() > MAX_ENVELOPE_CIPHERTEXT_LEN
+        if ciphertext_with_tag.len() < 16 || ciphertext_with_tag.len() > MAX_ENVELOPE_CIPHERTEXT_LEN
         {
             return Err(EnvelopeError::DecryptionFailed);
         }
@@ -93,7 +92,7 @@ impl LockedPlaintext {
                 drop(buf);
                 return Err(EnvelopeError::DecryptionFailed);
             }
-            // Flip decrypted page to PAGE_READONLY while live (prevents stray writes)
+
             let mut old_prot = PAGE_PROTECTION_FLAGS::default();
             if VirtualProtect(mem, alloc_len, PAGE_READONLY, &mut old_prot).is_ok() {
                 buf.readonly = true;
@@ -168,8 +167,7 @@ impl LockedPlaintext {
         aad: &[u8],
         ciphertext_with_tag: &[u8],
     ) -> Result<Self, EnvelopeError> {
-        if ciphertext_with_tag.len() < 16
-            || ciphertext_with_tag.len() > MAX_ENVELOPE_CIPHERTEXT_LEN
+        if ciphertext_with_tag.len() < 16 || ciphertext_with_tag.len() > MAX_ENVELOPE_CIPHERTEXT_LEN
         {
             return Err(EnvelopeError::DecryptionFailed);
         }
@@ -401,7 +399,10 @@ impl EphemeralSessionKey {
                 ttl_secs: env.ttl_secs,
             });
         }
-        let expiry_deadline = env.issued_at.saturating_add(env.ttl_secs).saturating_add(30);
+        let expiry_deadline = env
+            .issued_at
+            .saturating_add(env.ttl_secs)
+            .saturating_add(30);
         let max_future = now_epoch.saturating_add(60);
         if now_epoch > expiry_deadline || env.issued_at > max_future {
             return Err(EnvelopeError::Expired {
@@ -457,7 +458,7 @@ impl EphemeralSessionKey {
                         }
 
                         let shared = self.secret.diffie_hellman(&X25519Public::from(server_pub_arr));
-                        // RFC 7748 §6.1: reject low-order / non-contributory X25519 public keys
+
                         if !shared.was_contributory() {
                             return Err(EnvelopeError::DecryptionFailed);
                         }
@@ -630,11 +631,15 @@ mod tests {
             )
             .unwrap();
         let unwrapped = client_sess
-            .unwrap_envelope(&env, server_ed.verifying_key().as_bytes(), &clean_proof, now + 5)
+            .unwrap_envelope(
+                &env,
+                server_ed.verifying_key().as_bytes(),
+                &clean_proof,
+                now + 5,
+            )
             .unwrap();
         assert_eq!(&unwrapped[..], plaintext);
 
-        // Low-order all-zero X25519 public key must be rejected (RFC 7748 §6.1)
         let mut low_order_env = env.clone();
         low_order_env.server_ephemeral_pub_b64 = B64.encode([0u8; 32]);
         low_order_env.ed25519_sig_b64 = B64.encode(

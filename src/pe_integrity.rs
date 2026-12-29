@@ -193,10 +193,6 @@ fn apply_reloc_undo(buf: &mut [u8], sec_rva: u32, reloc_bytes: &[u8], delta: u64
     }
 }
 
-/// Computes a canonical structural BLAKE3 digest over PE entry point, DllCharacteristics,
-/// critical DataDirectories (Import, Reloc, TLS, LoadConfig, IAT, DelayImport — excluding
-/// CheckSum and SecurityDirectory so Authenticode signing stays valid), all non-vault section
-/// descriptors, and the `.pdata` exception/unwind table bytes.
 fn compute_structural_digest(
     entry_rva: u32,
     dll_chars: u16,
@@ -380,7 +376,7 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
             } else {
                 0
             };
-            // MSVC sets DIR_LOAD_CONFIG.Size = 0x40 even when the struct header Size is 320+ bytes.
+
             let lc_avail = lc_struct_sz
                 .max(lc_size as usize)
                 .min(pe.len().saturating_sub(lc_off));
@@ -419,7 +415,7 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
         if !is_text && !is_rdata {
             continue;
         }
-        // Reject duplicate .text or .rdata section headers (prevents section-smuggling)
+
         if (is_text && text_info.is_some()) || (is_rdata && rdata_info.is_some()) {
             return Err(IntegrityError::InvalidPeHeader);
         }
@@ -473,8 +469,6 @@ pub fn hash_pe_sections_from_bytes(pe: &[u8]) -> Result<PeDiskSectionHashes, Int
     })
 }
 
-/// Validates that a LoadConfig Control Flow Guard function pointer (`GuardCFCheckFunctionPointer`
-/// or `GuardCFDispatchFunctionPointer`), when populated, points into `ntdll.dll` (or inside own image).
 #[cfg(windows)]
 unsafe fn validate_cfg_pointer_in_ntdll(fn_ptr: usize, own_start: usize, own_end: usize) -> bool {
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
@@ -495,7 +489,9 @@ unsafe fn validate_cfg_pointer_in_ntdll(fn_ptr: usize, own_start: usize, own_end
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if let Some(ntdll) = crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("ntdll.dll")) {
+        if let Some(ntdll) =
+            crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("ntdll.dll"))
+        {
             return mbi.AllocationBase as *const u8 == ntdll;
         }
     }
@@ -509,14 +505,15 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
     };
 
     unsafe {
-        let base = crate::api_resolver::own_image_base().ok_or(IntegrityError::MissingModuleBase)?;
+        let base =
+            crate::api_resolver::own_image_base().ok_or(IntegrityError::MissingModuleBase)?;
         if *base != b'M' || *base.add(1) != b'Z' {
             return Err(IntegrityError::InvalidPeHeader);
         }
 
-        let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
-            base.add(0x3C) as *const [u8; 4],
-        )) as usize;
+        let e_lfanew =
+            u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4]))
+                as usize;
         if !(0x40..=0x10_0000).contains(&e_lfanew) {
             return Err(IntegrityError::InvalidPeHeader);
         }
@@ -553,17 +550,17 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
 
         let dd_off_in_opt = if is_pe32_plus { 112 } else { 96 };
         let dd_base = opt.add(dd_off_in_opt);
-        let num_dd = (u32::from_le_bytes(core::ptr::read_unaligned(
-            dd_base.sub(4) as *const [u8; 4],
-        )) as usize)
-            .min(16);
+        let num_dd =
+            (u32::from_le_bytes(core::ptr::read_unaligned(dd_base.sub(4) as *const [u8; 4]))
+                as usize)
+                .min(16);
         let read_dd = |idx: usize| -> (u32, u32) {
             if idx < num_dd && dd_off_in_opt + (idx + 1) * 8 <= opt_hdr_size {
                 let rva = u32::from_le_bytes(core::ptr::read_unaligned(
-                    dd_base.add(idx * 8) as *const [u8; 4],
+                    dd_base.add(idx * 8) as *const [u8; 4]
                 ));
                 let sz = u32::from_le_bytes(core::ptr::read_unaligned(
-                    dd_base.add(idx * 8 + 4) as *const [u8; 4],
+                    dd_base.add(idx * 8 + 4) as *const [u8; 4]
                 ));
                 (rva, sz)
             } else {
@@ -656,14 +653,13 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
                     continue;
                 }
                 let va = u64::from_le_bytes(core::ptr::read_unaligned(
-                    lc_ptr.add(field_off) as *const [u8; 8],
+                    lc_ptr.add(field_off) as *const [u8; 8]
                 ));
                 if va > live_base && va - live_base <= u32::MAX as u64 {
                     let ptr_rva = (va - live_base) as usize;
                     if ptr_rva.saturating_add(8) <= size_of_image {
-                        let target_fn = core::ptr::read_unaligned(
-                            base.add(ptr_rva) as *const usize,
-                        );
+                        let target_fn =
+                            core::ptr::read_unaligned(base.add(ptr_rva) as *const usize);
                         if !validate_cfg_pointer_in_ntdll(target_fn, own_start, own_end) {
                             cfg_pointer_tampered = true;
                         }
@@ -727,11 +723,8 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
             if (virtual_addr as usize).saturating_add(hash_len) > size_of_image {
                 return Err(IntegrityError::InvalidPeHeader);
             }
-            let live_slice =
-                core::slice::from_raw_parts(base.add(virtual_addr as usize), hash_len);
+            let live_slice = core::slice::from_raw_parts(base.add(virtual_addr as usize), hash_len);
 
-            // Code-cave defense: verify trailing executable page slack after `.text` contains
-            // only clean padding bytes (`0x00`, `0xCC`, or `0x90`), catching trampoline injection!
             if is_text {
                 let page_end = (virtual_addr as usize)
                     .saturating_add(hash_len)
@@ -740,10 +733,8 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
                 let slack_start = (virtual_addr as usize).saturating_add(hash_len);
                 let slack_end = page_end.min(size_of_image);
                 if slack_end > slack_start {
-                    let slack = core::slice::from_raw_parts(
-                        base.add(slack_start),
-                        slack_end - slack_start,
-                    );
+                    let slack =
+                        core::slice::from_raw_parts(base.add(slack_start), slack_end - slack_start);
                     if !is_clean_text_slack(slack) {
                         text_slack_tampered = true;
                     }
@@ -808,7 +799,6 @@ pub fn is_clean_text_slack(slack: &[u8]) -> bool {
         match slack[i] {
             0x00 | 0xCC | 0x90 => i += 1,
             0x66 => {
-                // Multi-byte x64 NOPs: 66 90, 66 66 90, 66 0F 1F ...
                 let mut p = i;
                 while p < slack.len() && slack[p] == 0x66 {
                     p += 1;
@@ -850,7 +840,7 @@ fn x64_nop_0f1f_len(b: &[u8]) -> Option<usize> {
     let rm = modrm & 7;
     let mut len = 3usize;
     if modu != 3 && rm == 4 {
-        len += 1; // SIB
+        len += 1;
     }
     len += match modu {
         0 if rm == 5 => 4,
@@ -890,8 +880,7 @@ unsafe fn check_iat_thunk_address(
     {
         return false;
     }
-    // For critical Windows security DLL imports, verify the resolved target actually lives inside
-    // a trusted Windows system module (defeats DLL-backed IAT hijacking!).
+
     if is_security_dll && !trusted_sys_bases.is_empty() {
         let alloc = mbi.AllocationBase as *const u8;
         if !trusted_sys_bases.contains(&alloc) {
@@ -937,7 +926,6 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
 
     let mut suspects = 0u32;
 
-    // 1. Standard Import Table (DataDirectory[1])
     if num_dd > 1 {
         let import_dir_rva =
             u32::from_le_bytes(core::ptr::read_unaligned(dd_base.add(8) as *const [u8; 4]))
@@ -996,13 +984,12 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
         }
     }
 
-    // 2. Delay-Load Import Table (DataDirectory[13]) — check already-resolved thunks
     if num_dd > 13 {
-        let delay_rva =
-            u32::from_le_bytes(core::ptr::read_unaligned(dd_base.add(13 * 8) as *const [u8; 4]))
-                as usize;
+        let delay_rva = u32::from_le_bytes(core::ptr::read_unaligned(
+            dd_base.add(13 * 8) as *const [u8; 4]
+        )) as usize;
         let delay_size = u32::from_le_bytes(core::ptr::read_unaligned(
-            dd_base.add(13 * 8 + 4) as *const [u8; 4],
+            dd_base.add(13 * 8 + 4) as *const [u8; 4]
         )) as usize;
         if delay_rva != 0
             && delay_size >= 32
@@ -1013,8 +1000,7 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
             let max_delay = (delay_size / 32).min(128);
             for d in 0..max_delay {
                 let desc = base.add(delay_rva + d * 32);
-                let attrs =
-                    u32::from_le_bytes(core::ptr::read_unaligned(desc as *const [u8; 4]));
+                let attrs = u32::from_le_bytes(core::ptr::read_unaligned(desc as *const [u8; 4]));
                 let dll_name_rva =
                     u32::from_le_bytes(core::ptr::read_unaligned(desc.add(4) as *const [u8; 4]))
                         as usize;
@@ -1163,7 +1149,7 @@ fn load_clean_ntdll_stubs() -> Vec<NtdllStubRec> {
     };
 
     let salt = crate::shield_gen::SHIELD_BUILD_SALT;
-    // Tier-1: Anti-debug syscalls (hooking these is ScyllaHide/TitanHide/Frida hard tamper!)
+
     let tier1_hashes: [u64; 7] = [
         crate::api_hash!("NtQueryInformationProcess"),
         crate::api_hash!("NtSetInformationThread"),
@@ -1173,7 +1159,7 @@ fn load_clean_ntdll_stubs() -> Vec<NtdllStubRec> {
         crate::api_hash!("NtQueryInformationThread"),
         crate::api_hash!("NtQueryObject"),
     ];
-    // Tier-2: Memory/registry syscalls (may be hooked by EDR/AV/overlays — soft telemetry!)
+
     let tier2_hashes: [u64; 11] = [
         crate::api_hash!("NtQueryVirtualMemory"),
         crate::api_hash!("NtClose"),
@@ -1384,16 +1370,46 @@ unsafe fn is_api_prologue_detoured(ptr: *const u8, sys_bases: &[*const u8]) -> b
 unsafe fn scan_prologue_hooks() -> u32 {
     let sys_bases = collect_trusted_sys_module_bases();
     let targets: [(u64, u64); 10] = [
-        (crate::mod_hash!("kernel32.dll"), crate::api_hash!("IsDebuggerPresent")),
-        (crate::mod_hash!("kernel32.dll"), crate::api_hash!("CheckRemoteDebuggerPresent")),
-        (crate::mod_hash!("kernel32.dll"), crate::api_hash!("GetThreadContext")),
-        (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtQueryInformationProcess")),
-        (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtSetInformationThread")),
-        (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtGetContextThread")),
-        (crate::mod_hash!("advapi32.dll"), crate::api_hash!("RegSetValueExW")),
-        (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegSetValueExW")),
-        (crate::mod_hash!("advapi32.dll"), crate::api_hash!("ChangeServiceConfigW")),
-        (crate::mod_hash!("bcrypt.dll"), crate::api_hash!("BCryptSignHash")),
+        (
+            crate::mod_hash!("kernel32.dll"),
+            crate::api_hash!("IsDebuggerPresent"),
+        ),
+        (
+            crate::mod_hash!("kernel32.dll"),
+            crate::api_hash!("CheckRemoteDebuggerPresent"),
+        ),
+        (
+            crate::mod_hash!("kernel32.dll"),
+            crate::api_hash!("GetThreadContext"),
+        ),
+        (
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("NtQueryInformationProcess"),
+        ),
+        (
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("NtSetInformationThread"),
+        ),
+        (
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("NtGetContextThread"),
+        ),
+        (
+            crate::mod_hash!("advapi32.dll"),
+            crate::api_hash!("RegSetValueExW"),
+        ),
+        (
+            crate::mod_hash!("kernelbase.dll"),
+            crate::api_hash!("RegSetValueExW"),
+        ),
+        (
+            crate::mod_hash!("advapi32.dll"),
+            crate::api_hash!("ChangeServiceConfigW"),
+        ),
+        (
+            crate::mod_hash!("bcrypt.dll"),
+            crate::api_hash!("BCryptSignHash"),
+        ),
     ];
 
     let mut suspects = 0u32;
@@ -1416,19 +1432,45 @@ unsafe fn scan_prologue_hooks() -> u32 {
 pub fn scan_registry_api_hooks() -> u32 {
     unsafe {
         let mut sys_bases = collect_trusted_sys_module_bases();
-        if let Some(pp) = crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("powrprof.dll")) {
+        if let Some(pp) =
+            crate::api_resolver::find_module_base_by_hash(crate::mod_hash!("powrprof.dll"))
+        {
             sys_bases.push(pp);
         }
 
         let targets: [(u64, u64); 8] = [
-            (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegSetValueExW")),
-            (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegCreateKeyExW")),
-            (crate::mod_hash!("kernelbase.dll"), crate::api_hash!("RegDeleteValueW")),
-            (crate::mod_hash!("advapi32.dll"), crate::api_hash!("RegSetValueExW")),
-            (crate::mod_hash!("advapi32.dll"), crate::api_hash!("ChangeServiceConfigW")),
-            (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtSetValueKey")),
-            (crate::mod_hash!("ntdll.dll"), crate::api_hash!("NtCreateKey")),
-            (crate::mod_hash!("powrprof.dll"), crate::api_hash!("PowerWriteACValueIndex")),
+            (
+                crate::mod_hash!("kernelbase.dll"),
+                crate::api_hash!("RegSetValueExW"),
+            ),
+            (
+                crate::mod_hash!("kernelbase.dll"),
+                crate::api_hash!("RegCreateKeyExW"),
+            ),
+            (
+                crate::mod_hash!("kernelbase.dll"),
+                crate::api_hash!("RegDeleteValueW"),
+            ),
+            (
+                crate::mod_hash!("advapi32.dll"),
+                crate::api_hash!("RegSetValueExW"),
+            ),
+            (
+                crate::mod_hash!("advapi32.dll"),
+                crate::api_hash!("ChangeServiceConfigW"),
+            ),
+            (
+                crate::mod_hash!("ntdll.dll"),
+                crate::api_hash!("NtSetValueKey"),
+            ),
+            (
+                crate::mod_hash!("ntdll.dll"),
+                crate::api_hash!("NtCreateKey"),
+            ),
+            (
+                crate::mod_hash!("powrprof.dll"),
+                crate::api_hash!("PowerWriteACValueIndex"),
+            ),
         ];
         let mut suspects = 0u32;
         for (mod_h, fn_h) in targets {
@@ -1554,13 +1596,11 @@ pub fn parse_embedded_trailer(data: &[u8]) -> Option<(SignedIntegrityTrailer, us
     try_decode_at(eof_start).map(|tr| (tr, eof_start))
 }
 
-/// Fast seek-based trailer reader: reads only the 4 KB PE header + small trailer window
-/// instead of loading the entire 30+ MB executable into memory.
 #[kiwi_obf_macro::kiwi_obf]
 pub fn read_embedded_trailer() -> Option<SignedIntegrityTrailer> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::api_resolver::own_module_path()?;
     let mut f = std::fs::File::open(exe).ok()?;
     let file_len = f.metadata().ok()?.len() as usize;
     if file_len < TRAILER_WIRE_LEN {
@@ -1572,7 +1612,6 @@ pub fn read_embedded_trailer() -> Option<SignedIntegrityTrailer> {
     let mut hdr = vec![0u8; hdr_len];
     f.read_exact(&mut hdr).ok()?;
 
-    // Check pre-Authenticode offset first if PE has a SecurityDirectory
     if hdr.len() >= 0x100 && hdr[0] == b'M' && hdr[1] == b'Z' {
         let e_lfanew = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
         if e_lfanew.saturating_add(24 + 120) <= hdr.len()
@@ -1614,7 +1653,6 @@ pub fn read_embedded_trailer() -> Option<SignedIntegrityTrailer> {
         }
     }
 
-    // Fallback: unsigned EOF trailer
     let mut eof_buf = [0u8; TRAILER_WIRE_LEN];
     f.seek(SeekFrom::Start((file_len - TRAILER_WIRE_LEN) as u64))
         .ok()?;
@@ -1716,7 +1754,7 @@ pub fn parse_embedded_trailer_v2(data: &[u8]) -> Option<(SignedIntegrityTrailerV
 pub fn read_embedded_trailer_v2() -> Option<SignedIntegrityTrailerV2> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let exe = std::env::current_exe().ok()?;
+    let exe = crate::api_resolver::own_module_path()?;
     let mut f = std::fs::File::open(exe).ok()?;
     let file_len = f.metadata().ok()?.len() as usize;
     if file_len < TRAILER_V2_WIRE_LEN {

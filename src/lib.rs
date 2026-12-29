@@ -1,3 +1,5 @@
+#![allow(clippy::missing_safety_doc)]
+
 pub mod anti_debug;
 pub mod anti_re;
 pub mod api_resolver;
@@ -9,13 +11,13 @@ pub mod mitigation;
 pub mod monitor_guard;
 pub mod obf;
 pub mod pe_integrity;
+pub mod pe_sealer;
 pub mod pe_vault;
+pub mod syscall;
 pub mod tpm_dpop;
 pub mod watchdog;
 
-pub use kiwi_obf_macro::{
-    kiwi_obf, obf_opaque_false, obf_opaque_true, obf_u32, obf_u64,
-};
+pub use kiwi_obf_macro::{kiwi_obf, obf_opaque_false, obf_opaque_true, obf_u32, obf_u64};
 
 #[doc(hidden)]
 pub mod shield_gen {
@@ -113,17 +115,35 @@ fn json_object_has_no_duplicate_keys(bytes: &[u8]) -> bool {
         fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.write_str("JSON value without duplicate object keys")
         }
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(NoDupValue) }
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(NoDupValue) }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(NoDupValue) }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(NoDupValue) }
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(NoDupValue) }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(NoDupValue) }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(NoDupValue)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(NoDupValue)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(NoDupValue)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(NoDupValue)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(NoDupValue)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(NoDupValue)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
             while seq.next_element::<NoDupValue>()?.is_some() {}
             Ok(NoDupValue)
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
             let mut seen = std::collections::HashSet::new();
             while let Some((k, _v)) = map.next_entry::<String, NoDupValue>()? {
                 if !seen.insert(k) {
@@ -439,8 +459,6 @@ pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
     out
 }
 
-/// In release builds, emit compact opaque bit codes (`f00`..`f34`) so human-readable anti-tamper
-/// flag names never leak as plaintext `.rdata` landmarks.
 #[cfg(not(any(debug_assertions, test)))]
 pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
     const COMPACT: &[(u64, &str)] = &[
@@ -604,7 +622,6 @@ impl ShieldRuntime {
                                 }
                             }
                         } else if let Some(trailer) = pe_integrity::read_embedded_trailer() {
-                            // Only accept legacy v1 trailer when NO v2 trailer marker is present (prevents downgrade)
                             let msg = trailer.canonical_payload();
                             let sig = Signature::from_bytes(&trailer.ed25519_sig);
                             if vk.verify_strict(&msg, &sig).is_ok() {
@@ -635,7 +652,7 @@ impl ShieldRuntime {
                             pubkey,
                         ) {
                             let mut policy_ok = true;
-                            // Fail closed when sealed policy manifest fails JSON parsing
+
                             match serde_json::from_slice::<VaultPolicyManifest>(&plaintext) {
                                 Ok(manifest) => {
                                     if let Some(ref exp_struct) = manifest.structural_blake3 {
@@ -707,7 +724,6 @@ impl ShieldRuntime {
             }
         }
 
-        // Synchronous initial integrity verification (closes startup TOCTOU window before first watchdog beat!)
         #[cfg(not(debug_assertions))]
         if let Some(ref lp) = live_pe {
             if lp.text_blake3 != expected_pe_hash
@@ -935,7 +951,8 @@ impl ShieldRuntime {
         let expected_prog = self.policy_program_digest();
         let expected_ctx = self.build_execution_context(session_nonce);
         let domain = crate::obf_str!("kiwi-shield-vm-attest-v2");
-        let release_key = proof.derive_release_key(domain.as_bytes(), &expected_prog, &expected_ctx);
+        let release_key =
+            proof.derive_release_key(domain.as_bytes(), &expected_prog, &expected_ctx);
         let commit = proof.challenge_commitment_bound(
             session_nonce,
             &self.hwid.composite_hash,
@@ -1016,7 +1033,6 @@ impl ShieldRuntime {
     pub fn check_execution_monitor_guard(&self) -> monitor_guard::MonitorGuardReport {
         let mut rep = monitor_guard::check_active_monitors(false);
         if pe_integrity::scan_registry_api_hooks() > 0 {
-            // AV/EDR products routinely hook Reg* APIs; report as soft telemetry rather than hard-blocking clean hosts.
             rep.soft_flags |= monitor_guard::MONITOR_FLAG_API_HOOK;
             rep.detected_tools
                 .push(crate::obf_str!("api_hook:registry").to_string());
@@ -1024,9 +1040,6 @@ impl ShieldRuntime {
         rep
     }
 
-    /// Derives a machine-bound local storage AEAD key for `state.db` rollback journals.
-    /// Deliberately decoupled from build-volatile `.kwsec` random padding so upgrading
-    /// the application NEVER invalidates existing stock-rollback backups!
     pub fn derive_local_storage_key(&self, context: &str) -> Zeroizing<[u8; 32]> {
         let stable_ent = self.hwid.stable_session_entropy();
         let pepper = crate::obf_str!("kiwi-shield-local-storage-v2");
@@ -1036,7 +1049,6 @@ impl ShieldRuntime {
         Zeroizing::new(*hasher.finalize().as_bytes())
     }
 
-    /// Legacy v1 storage key (for seamless migration if an older sealed `.kwsec` build wrote rows).
     pub fn derive_legacy_vault_storage_key(&self, context: &str) -> Zeroizing<[u8; 32]> {
         let stable_ent = self.hwid.stable_session_entropy();
         let mut hasher = blake3::Hasher::new_derive_key(context);
@@ -1174,20 +1186,10 @@ mod tests {
         assert!(!vm_free.is_clean());
 
         let mac_clean = rt.compute_vm_attest_mac(&vm_ok, "ch_123", "deadbeef01020304", "user_1");
-        let mac_bound_ok = rt.compute_vm_attest_mac_bound(
-            &vm_ok,
-            "ch_123",
-            "deadbeef01020304",
-            "user_1",
-            0xCAFE,
-        );
-        let mac_bound_wrong_nonce = rt.compute_vm_attest_mac_bound(
-            &vm_ok,
-            "ch_123",
-            "deadbeef01020304",
-            "user_1",
-            0xBEEF,
-        );
+        let mac_bound_ok =
+            rt.compute_vm_attest_mac_bound(&vm_ok, "ch_123", "deadbeef01020304", "user_1", 0xCAFE);
+        let mac_bound_wrong_nonce =
+            rt.compute_vm_attest_mac_bound(&vm_ok, "ch_123", "deadbeef01020304", "user_1", 0xBEEF);
         let mac_poison = rt.compute_vm_attest_mac(&vm_free, "ch_123", "deadbeef01020304", "user_1");
         assert_eq!(mac_clean.len(), 64);
         assert_eq!(mac_clean, mac_bound_ok);
@@ -1235,7 +1237,7 @@ mod tests {
             payload_sha,
             now as i64 + 5
         ));
-        // Pipe delimiter injection in lease must be rejected
+
         let mut injected = lease.clone();
         injected.subject_id = "user_1|evil".into();
         assert!(!verify_action_lease(

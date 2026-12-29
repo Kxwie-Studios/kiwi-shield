@@ -62,8 +62,6 @@ macro_rules! api_hash {
     }};
 }
 
-/// # Safety
-/// Must be called on x86_64 Windows where `gs:[0x60]` points to the current process PEB.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[inline(always)]
 pub unsafe fn current_peb() -> *const u8 {
@@ -76,66 +74,73 @@ pub unsafe fn current_peb() -> *const u8 {
     peb
 }
 
-/// Resolves the current process's own image base directly via `PEB + 0x10`
-/// and cross-checks it against `VirtualQuery(own_image_base).AllocationBase`
-/// to resist `GetModuleHandleW(NULL)` dual-mapping hooks.
-///
-/// # Safety
-/// Must be called on Windows.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub unsafe fn own_image_base() -> Option<*const u8> {
+pub unsafe fn own_module_base() -> Option<*const u8> {
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
-
-    let peb = current_peb();
-    if peb.is_null() {
-        return None;
-    }
-    let peb_base = core::ptr::read_unaligned(peb.add(0x10) as *const *const u8);
-    if peb_base.is_null() {
-        return None;
-    }
-
-    let mut peb_mbi = MEMORY_BASIC_INFORMATION::default();
-    let peb_sz = VirtualQuery(
-        Some(peb_base.cast()),
-        &mut peb_mbi,
-        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-    );
-    if peb_sz == 0
-        || peb_mbi.Type != MEM_IMAGE
-        || peb_mbi.AllocationBase as *const u8 != peb_base
-        || peb_mbi.RegionSize < 0x100
-    {
-        return None;
-    }
-    if *peb_base != b'M' || *peb_base.add(1) != b'Z' {
-        return None;
-    }
-    let e_lfanew =
-        u32::from_le_bytes(core::ptr::read_unaligned(peb_base.add(0x3C) as *const [u8; 4]))
-            as usize;
-    if !(0x40..=0x10_0000).contains(&e_lfanew) {
-        return None;
-    }
-    let nt = peb_base.add(e_lfanew);
-    if *nt != b'P' || *nt.add(1) != b'E' || *nt.add(2) != 0 || *nt.add(3) != 0 {
-        return None;
-    }
 
     let mut self_mbi = MEMORY_BASIC_INFORMATION::default();
     let self_sz = VirtualQuery(
-        Some(own_image_base as *const () as *const c_void),
+        Some(own_module_base as *const () as *const c_void),
         &mut self_mbi,
         core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
     );
-    if self_sz == 0 || self_mbi.Type != MEM_IMAGE || self_mbi.AllocationBase.is_null() {
+    if self_sz == 0
+        || self_mbi.Type != MEM_IMAGE
+        || self_mbi.AllocationBase.is_null()
+        || self_mbi.RegionSize < 0x100
+    {
         return None;
     }
-    Some(peb_base)
+    let base = self_mbi.AllocationBase as *const u8;
+    if *base != b'M' || *base.add(1) != b'Z' {
+        return None;
+    }
+    let e_lfanew =
+        u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4])) as usize;
+    if !(0x40..=0x10_0000).contains(&e_lfanew) {
+        return None;
+    }
+    let nt = base.add(e_lfanew);
+    if *nt != b'P' || *nt.add(1) != b'E' || *nt.add(2) != 0 || *nt.add(3) != 0 {
+        return None;
+    }
+    Some(base)
 }
 
-/// # Safety
-/// Must be called on x86_64 Windows; parses the loaded PE header of the module containing this crate.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe fn own_image_base() -> Option<*const u8> {
+    own_module_base()
+}
+
+#[cfg(windows)]
+pub fn own_module_path() -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    let base = unsafe { own_module_base()? };
+    let hmod = HMODULE(base as *mut c_void);
+    let mut cap = 512usize;
+    while cap <= 32768 {
+        let mut buf = vec![0u16; cap];
+        let len = unsafe { GetModuleFileNameW(hmod, &mut buf) } as usize;
+        if len == 0 {
+            return std::env::current_exe().ok();
+        }
+        if len < cap {
+            return Some(std::path::PathBuf::from(String::from_utf16_lossy(
+                &buf[..len],
+            )));
+        }
+        cap *= 2;
+    }
+    std::env::current_exe().ok()
+}
+
+#[cfg(not(windows))]
+pub fn own_module_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub unsafe fn own_code_bounds() -> Option<(usize, usize)> {
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
@@ -176,24 +181,30 @@ pub unsafe fn own_code_bounds() -> Option<(usize, usize)> {
     Some((start, start.saturating_add(size_of_image)))
 }
 
-/// # Safety
-/// Stub returning `None` on non-Windows x86_64 targets.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 pub unsafe fn own_code_bounds() -> Option<(usize, usize)> {
     None
 }
 
 #[cfg(all(windows, not(target_arch = "x86_64")))]
-pub unsafe fn own_image_base() -> Option<*const u8> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    let hmod = GetModuleHandleW(PCWSTR::null()).ok()?;
-    let base = hmod.0 as *const u8;
-    if base.is_null() {
-        None
-    } else {
-        Some(base)
+pub unsafe fn own_module_base() -> Option<*const u8> {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE};
+
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(own_module_base as *const () as *const c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    if sz == 0 || mbi.Type != MEM_IMAGE || mbi.AllocationBase.is_null() {
+        return None;
     }
+    Some(mbi.AllocationBase as *const u8)
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+pub unsafe fn own_image_base() -> Option<*const u8> {
+    own_module_base()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -201,7 +212,6 @@ fn hash_utf16_ascii_lower(slice: &[u16], build_salt: u64) -> u64 {
     let mut h: u64 = API_MOD_INIT ^ build_salt;
     for &ch in slice {
         if ch > 0x007F {
-            // Fold high byte cleanly so non-ASCII UTF-16 code units never collide with ASCII
             h = hash_step(h, (ch >> 8) as u8, API_MOD_PRIME, API_MOD_ROT);
             h = hash_step(h, (ch & 0xFF) as u8, API_MOD_PRIME, API_MOD_ROT);
         } else {
@@ -380,20 +390,12 @@ unsafe fn find_module_base_by_hash_unlocked(target_mod_hash: u64) -> Option<*con
     None
 }
 
-/// # Safety
-/// Walks the process PEB loader list under the Windows loader lock.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub unsafe fn find_module_base_by_hash(target_mod_hash: u64) -> Option<*const u8> {
     let _ldr_guard = LoaderLockGuard::acquire();
     find_module_base_by_hash_unlocked(target_mod_hash)
 }
 
-/// Collects the image base addresses of all loaded modules whose PEB `FullDllName`
-/// resides inside the OS `System32` directory (case-insensitive, rejecting `..` traversal).
-/// Used to verify IAT thunks and API forwarder targets without maintaining a brittle static DLL list.
-///
-/// # Safety
-/// Walks the process PEB loader list; caller must ensure no concurrent loader table corruption.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -410,11 +412,14 @@ pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
             c
         }
     };
-    let mut prefix: Vec<u16> = sys_buf[..sys_len].iter().map(|&c| to_lower_u16(c)).collect();
+    let mut prefix: Vec<u16> = sys_buf[..sys_len]
+        .iter()
+        .map(|&c| to_lower_u16(c))
+        .collect();
     if prefix.last().copied() != Some(b'\\' as u16) {
         prefix.push(b'\\' as u16);
     }
-    // Derive Windows root directory (e.g. `c:\windows\`) so WinSxS / AppPatch64 / \SystemRoot\ are also trusted.
+
     let win_root: Vec<u16> = {
         let trimmed = &prefix[..prefix.len().saturating_sub(1)];
         if let Some(pos) = trimmed.iter().rposition(|&c| c == b'\\' as u16) {
@@ -462,7 +467,7 @@ pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
             && (4..=1024).contains(&full_len_bytes)
         {
             let mut slice = core::slice::from_raw_parts(full_buf, full_len_bytes / 2);
-            // Strip optional `\\?\` or `\??\` NT/extended path prefix
+
             if slice.len() > 4
                 && slice[0] == b'\\' as u16
                 && (slice[1] == b'\\' as u16 || slice[1] == b'?' as u16)
@@ -506,8 +511,6 @@ pub unsafe fn collect_system32_module_bases() -> Vec<*const u8> {
     out
 }
 
-/// # Safety
-/// Parses in-memory PE32+ export directories of loaded modules; caller must ensure valid memory layout.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[kiwi_obf_macro::kiwi_obf]
 pub unsafe fn resolve_export_by_hash(
@@ -518,9 +521,6 @@ pub unsafe fn resolve_export_by_hash(
     resolve_export_recursive_with_base(target_mod_hash, target_fn_hash, None, 0).map(|(p, _)| p)
 }
 
-/// # Safety
-/// Resolves an export and pins the owning DLL via `LdrAddRefDll` while holding the loader lock,
-/// preventing concurrent `FreeLibrary` unload races across the lifetime of the returned guard.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub unsafe fn resolve_pinned_export_by_hash(
     target_mod_hash: u64,
@@ -529,8 +529,7 @@ pub unsafe fn resolve_pinned_export_by_hash(
     let _ldr_guard = LoaderLockGuard::acquire();
     let api = loader_api();
     let (add_ref, unload) = (api.add_ref?, api.unload?);
-    let (ptr, base) =
-        resolve_export_recursive_with_base(target_mod_hash, target_fn_hash, None, 0)?;
+    let (ptr, base) = resolve_export_recursive_with_base(target_mod_hash, target_fn_hash, None, 0)?;
     if add_ref(0, base as *mut c_void) != 0 {
         return None;
     }
@@ -555,9 +554,8 @@ unsafe fn resolve_export_recursive_with_base(
     if *base != b'M' || *base.add(1) != b'Z' {
         return None;
     }
-    let e_lfanew = u32::from_le_bytes(core::ptr::read_unaligned(
-        base.add(0x3C) as *const [u8; 4],
-    )) as usize;
+    let e_lfanew =
+        u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4])) as usize;
     if !(0x40..=0x10_0000).contains(&e_lfanew) {
         return None;
     }
@@ -597,28 +595,18 @@ unsafe fn resolve_export_recursive_with_base(
     let ords_rva =
         u32::from_le_bytes(core::ptr::read_unaligned(exp.add(36) as *const [u8; 4])) as usize;
 
-    if num_funcs == 0
-        || funcs_rva.saturating_add(num_funcs.saturating_mul(4)) > size_of_image
-    {
+    if num_funcs == 0 || funcs_rva.saturating_add(num_funcs.saturating_mul(4)) > size_of_image {
         return None;
     }
     let funcs = base.add(funcs_rva) as *const u32;
 
-    // Direct ordinal lookup (for `DLL.#123` forwarded exports)
     if let Some(wanted_ord) = target_ordinal {
         let idx = (wanted_ord as usize).checked_sub(ord_base)?;
         if idx >= num_funcs {
             return None;
         }
         let fn_rva = core::ptr::read_unaligned(funcs.add(idx)) as usize;
-        return resolve_fn_rva_or_forwarder(
-            base,
-            size_of_image,
-            exp_rva,
-            exp_size,
-            fn_rva,
-            depth,
-        );
+        return resolve_fn_rva_or_forwarder(base, size_of_image, exp_rva, exp_size, fn_rva, depth);
     }
 
     if names_rva.saturating_add(num_names.saturating_mul(4)) > size_of_image
@@ -697,7 +685,6 @@ unsafe fn resolve_fn_rva_or_forwarder(
         let salt = crate::shield_gen::SHIELD_BUILD_SALT;
         let next_mod_h = hash_module_name(&dll_buf[..dll_part.len() + 4], salt);
 
-        // Check for ordinal forwarder `DLL.#123`
         let (next_fn_h, next_ord) = if fn_part.starts_with(b"#") {
             let mut ord_val: u32 = 0;
             let mut ok = fn_part.len() > 1;
@@ -724,8 +711,6 @@ unsafe fn resolve_fn_rva_or_forwarder(
             return Some(resolved);
         }
 
-        // Windows 10/11 API-set forwarders (`api-ms-win-*` / `ext-ms-win-*`):
-        // First query real PEB.ApiSetMap v6 directly, then fall back to core host DLLs.
         if next_ord.is_none() {
             if let Some(host_h) = resolve_api_set_v6_host_hash(dll_part, salt) {
                 if host_h != next_mod_h {
@@ -775,7 +760,7 @@ unsafe fn resolve_api_set_v6_host_hash(api_set_name: &[u8], salt: u64) -> Option
     if &pfx != b"api-" && &pfx != b"ext-" {
         return None;
     }
-    // Strip trailing `-<version>` if present for HashedLength matching
+
     let needle = match api_set_name.iter().rposition(|&b| b == b'-') {
         Some(pos) if pos > 4 => &api_set_name[..pos],
         _ => api_set_name,
@@ -791,7 +776,8 @@ unsafe fn resolve_api_set_v6_host_hash(api_set_name: &[u8], salt: u64) -> Option
     }
     let version = u32::from_le_bytes(core::ptr::read_unaligned(ns as *const [u8; 4]));
     let size = u32::from_le_bytes(core::ptr::read_unaligned(ns.add(4) as *const [u8; 4])) as usize;
-    let count = u32::from_le_bytes(core::ptr::read_unaligned(ns.add(12) as *const [u8; 4])) as usize;
+    let count =
+        u32::from_le_bytes(core::ptr::read_unaligned(ns.add(12) as *const [u8; 4])) as usize;
     let entry_off =
         u32::from_le_bytes(core::ptr::read_unaligned(ns.add(16) as *const [u8; 4])) as usize;
     if version != 6 || !(24..=16 * 1024 * 1024).contains(&size) || count > 4096 {
@@ -820,19 +806,19 @@ unsafe fn resolve_api_set_v6_host_hash(api_set_name: &[u8], salt: u64) -> Option
             continue;
         }
         let u16_name = core::slice::from_raw_parts(ns.add(name_off) as *const u16, needle.len());
-        let matches = u16_name.iter().zip(needle.iter()).all(|(&w, &b)| {
-            w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b)
-        });
+        let matches = u16_name
+            .iter()
+            .zip(needle.iter())
+            .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b));
         if matches {
             let ve = ns.add(val_off);
             let host_off =
-                u32::from_le_bytes(core::ptr::read_unaligned(ve.add(12) as *const [u8; 4])) as usize;
+                u32::from_le_bytes(core::ptr::read_unaligned(ve.add(12) as *const [u8; 4]))
+                    as usize;
             let host_len =
-                u32::from_le_bytes(core::ptr::read_unaligned(ve.add(16) as *const [u8; 4])) as usize;
-            if host_len >= 2
-                && (host_len & 1) == 0
-                && host_off.saturating_add(host_len) <= size
-            {
+                u32::from_le_bytes(core::ptr::read_unaligned(ve.add(16) as *const [u8; 4]))
+                    as usize;
+            if host_len >= 2 && (host_len & 1) == 0 && host_off.saturating_add(host_len) <= size {
                 let host_u16 =
                     core::slice::from_raw_parts(ns.add(host_off) as *const u16, host_len / 2);
                 return Some(hash_utf16_ascii_lower(host_u16, salt));
@@ -842,8 +828,6 @@ unsafe fn resolve_api_set_v6_host_hash(api_set_name: &[u8], salt: u64) -> Option
     None
 }
 
-/// # Safety
-/// Stub returning `None` on non-Windows x86_64 targets.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 pub unsafe fn resolve_export_by_hash(
     _target_mod_hash: u64,
@@ -920,7 +904,7 @@ mod tests {
         unsafe {
             let adv_w = crate::obf_wstr!("advapi32.dll");
             let _ = LoadLibraryW(windows::core::PCWSTR(adv_w.as_ptr()));
-            // On Windows 10/11, advapi32!ChangeServiceConfigW forwards via api-ms-win-service-* -> sechost.dll
+
             assert!(resolve_export_by_hash(
                 crate::mod_hash!("advapi32.dll"),
                 crate::api_hash!("ChangeServiceConfigW")

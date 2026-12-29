@@ -5,7 +5,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use kiwi_shield::envelope::{
-    canonical_transcript, EphemeralSessionKey, EnvelopeError, SignedJitEnvelope,
+    canonical_transcript, EnvelopeError, EphemeralSessionKey, SignedJitEnvelope,
     ENVELOPE_HKDF_INFO, ENVELOPE_HKDF_INFO_V2,
 };
 use kiwi_shield::pe_integrity::{
@@ -16,9 +16,7 @@ use kiwi_shield::pe_vault::{
 };
 #[cfg(windows)]
 use kiwi_shield::tpm_dpop::{verify_dpop_proof, verify_dpop_proof_with_freshness};
-use kiwi_shield::{
-    verify_action_lease, verify_ed25519_jwt, ShieldRuntime, SignedActionLease,
-};
+use kiwi_shield::{verify_action_lease, verify_ed25519_jwt, ShieldRuntime, SignedActionLease};
 use kiwi_vm::policy::{build_entitlement_policy, precompiled_entitlement_policy_pair};
 use kiwi_vm::{KiwiVm, VmError};
 use rand::rngs::OsRng;
@@ -30,8 +28,20 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 fn attack_1_vm_bytecode_tamper_and_build_replay_blocked() {
     let (mut pa, pb) = precompiled_entitlement_policy_pair();
     let clean_14: [u64; 14] = [
-        1, 1, 0, 0xAAAA, 0xBBBB, 0xAAAA, 0xBBBB, 1_760_000_000, 1_760_000_900, 0x1337,
-        0xCCCC, 0xDDDD, 0xCCCC, 0xDDDD,
+        1,
+        1,
+        0,
+        0xAAAA,
+        0xBBBB,
+        0xAAAA,
+        0xBBBB,
+        1_760_000_000,
+        1_760_000_900,
+        0x1337,
+        0xCCCC,
+        0xDDDD,
+        0xCCCC,
+        0xDDDD,
     ];
     let mut vm = KiwiVm::new();
     assert!(vm.execute_dual(&pa, &pb, &clean_14).unwrap().is_clean());
@@ -90,8 +100,20 @@ fn attack_2_every_tamper_signal_poisons_vm_and_server_mac() {
     let mut vm = KiwiVm::new();
     for bit in [0u32, 1, 2, 5, 8, 9, 10, 13, 15, 19, 22, 23, 24] {
         let poisoned_inputs: [u64; 14] = [
-            1, 1, 1u64 << bit, 0x1111, 0x2222, 0x1111, 0x2222, now, now + 900, 0xCAFE,
-            0x3333, 0x4444, 0x3333, 0x4444,
+            1,
+            1,
+            1u64 << bit,
+            0x1111,
+            0x2222,
+            0x1111,
+            0x2222,
+            now,
+            now + 900,
+            0xCAFE,
+            0x3333,
+            0x4444,
+            0x3333,
+            0x4444,
         ];
         let proof = vm.execute_dual(&pa, &pb, &poisoned_inputs).unwrap();
         assert!(!proof.is_clean());
@@ -127,7 +149,10 @@ fn attack_3_forged_jwt_alg_none_and_zero_pubkey_fail_closed() {
         )
         .as_bytes(),
     );
-    let forged = format!("{hdr}.{forged_pay}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
+    let forged = format!(
+        "{hdr}.{forged_pay}.{}",
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    );
     assert!(verify_ed25519_jwt(&forged, &pk, iss, aud, now).is_none());
 
     let none_hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
@@ -376,10 +401,7 @@ fn api_hashes_diverge_from_standard_fnv1a() {
         }
         h
     }
-    assert_ne!(
-        kiwi_shield::mod_hash!("ntdll.dll"),
-        std_fnv1a(b"ntdll.dll")
-    );
+    assert_ne!(kiwi_shield::mod_hash!("ntdll.dll"), std_fnv1a(b"ntdll.dll"));
     assert_ne!(
         kiwi_shield::api_hash!("NtQueryInformationProcess"),
         std_fnv1a(b"NtQueryInformationProcess")
@@ -390,32 +412,25 @@ fn api_hashes_diverge_from_standard_fnv1a() {
 fn attack_6_bound_vm_mac_and_envelope_reject_cross_session_replay() {
     let rt = ShieldRuntime::initialize(None);
     let now = 1_760_000_000u64;
-    let proof_a = rt.attest_execution(1, 1, now, now + 900, 0x1111_2222).unwrap();
+    let proof_a = rt
+        .attest_execution(1, 1, now, now + 900, 0x1111_2222)
+        .unwrap();
     assert!(proof_a.is_clean());
     assert!(proof_a.verify_seal());
 
-    let mac_matching = rt.compute_vm_attest_mac_bound(
-        &proof_a,
-        "ch_1",
-        "aabbccdd",
-        "usr_1",
-        0x1111_2222,
-    );
-    let mac_replayed = rt.compute_vm_attest_mac_bound(
-        &proof_a,
-        "ch_1",
-        "aabbccdd",
-        "usr_1",
-        0x9999_8888,
-    );
+    let mac_matching =
+        rt.compute_vm_attest_mac_bound(&proof_a, "ch_1", "aabbccdd", "usr_1", 0x1111_2222);
+    let mac_replayed =
+        rt.compute_vm_attest_mac_bound(&proof_a, "ch_1", "aabbccdd", "usr_1", 0x9999_8888);
     assert_ne!(
         mac_matching, mac_replayed,
         "replaying a clean VM proof with a different session nonce must diverge MAC"
     );
 
-    // Mutating proof.key in memory breaks internal seal and diverges MAC
     let mut forged = proof_a.clone();
-    forged.key[0] ^= 0xFF;
+    let mut fk = *forged.key();
+    fk[0] ^= 0xFF;
+    forged.tamper_for_test(Some(fk), None);
     assert!(!forged.verify_seal());
     assert!(!forged.is_clean());
     let mac_forged = rt.compute_vm_attest_mac(&forged, "ch_1", "aabbccdd", "usr_1");
@@ -429,7 +444,6 @@ fn attack_7_storage_key_stable_across_builds_and_no_plaintext_re_strings() {
     let k_b = rt.derive_local_storage_key("kiwi-state-db-v1");
     assert_eq!(*k_a, *k_b);
 
-    // Weak / zero Ed25519 keys must fail closed everywhere
     assert!(verify_ed25519_jwt("a.b.c", &[0u8; 32], "iss", "aud", 100).is_none());
     let lease = SignedActionLease {
         lease_id: "l1".into(),
@@ -440,8 +454,10 @@ fn attack_7_storage_key_stable_across_builds_and_no_plaintext_re_strings() {
         payload_sha256: "deadbeef".into(),
         ed25519_sig_b64: B64.encode([0u8; 64]),
     };
-    assert!(!verify_action_lease(&lease, &[0u8; 32], "p", "hw", "deadbeef", 110));
-    // Empty expected_hwid must fail closed
+    assert!(!verify_action_lease(
+        &lease, &[0u8; 32], "p", "hw", "deadbeef", 110
+    ));
+
     let sk = SigningKey::generate(&mut OsRng);
     let pk = sk.verifying_key().to_bytes();
     assert!(!verify_action_lease(&lease, &pk, "p", "", "deadbeef", 110));
@@ -567,7 +583,6 @@ fn attack_9_v2_envelope_silent_aead_failure_and_v2_attest_mac() {
         .unwrap();
     assert_eq!(&plain[..], br#"{"v":2,"ok":true}"#);
 
-    // Poisoned proof must fail uniformly as DecryptionFailed (no UntrustedExecutionContext oracle).
     assert!(matches!(
         client_sess.unwrap_envelope_v2_bound(
             &env,
@@ -582,9 +597,12 @@ fn attack_9_v2_envelope_silent_aead_failure_and_v2_attest_mac() {
         Err(EnvelopeError::DecryptionFailed)
     ));
 
-    let mac_v2_ok = rt.compute_vm_attest_mac_v2_bound(&clean_proof, cid, cnonce, "usr_1", session_nonce);
-    let mac_v2_bad = rt.compute_vm_attest_mac_v2_bound(&bad_proof, cid, cnonce, "usr_1", session_nonce);
-    let mac_v2_nonce = rt.compute_vm_attest_mac_v2_bound(&clean_proof, cid, cnonce, "usr_1", session_nonce ^ 1);
+    let mac_v2_ok =
+        rt.compute_vm_attest_mac_v2_bound(&clean_proof, cid, cnonce, "usr_1", session_nonce);
+    let mac_v2_bad =
+        rt.compute_vm_attest_mac_v2_bound(&bad_proof, cid, cnonce, "usr_1", session_nonce);
+    let mac_v2_nonce =
+        rt.compute_vm_attest_mac_v2_bound(&clean_proof, cid, cnonce, "usr_1", session_nonce ^ 1);
     assert_eq!(mac_v2_ok.len(), 64);
     assert_ne!(mac_v2_ok, mac_v2_bad);
     assert_ne!(mac_v2_ok, mac_v2_nonce);
@@ -624,7 +642,7 @@ fn attack_10_dpop_p256_signature_verifies_and_trailer_v2_roundtrips() {
             proof.timestamp.saturating_add(120),
             60
         ));
-        // Delimiter injection must be rejected
+
         assert!(!verify_dpop_proof(
             &proof,
             "POST|evil",
@@ -679,7 +697,9 @@ fn v14_explicit_unit_return_shadowing_and_multibyte_nop_slack() {
         0x00, 0xCC, 0x90, 0x66, 0x90, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0x66, 0x0F, 0x1F, 0x84, 0x00,
         0x00, 0x00, 0x00, 0x00
     ]));
-    assert!(!kiwi_shield::pe_integrity::is_clean_text_slack(&[0x00, 0xE9, 0x00, 0x00, 0x00, 0x00]));
+    assert!(!kiwi_shield::pe_integrity::is_clean_text_slack(&[
+        0x00, 0xE9, 0x00, 0x00, 0x00, 0x00
+    ]));
     assert!(!kiwi_shield::tpm_dpop::is_p256_low_s(&[0xFF; 64]));
     let mut valid_low_s = [0u8; 64];
     valid_low_s[31] = 1;

@@ -80,8 +80,6 @@ pub const fn location_hash(s: &[u8]) -> u64 {
     h
 }
 
-/// Mixes source location with content length & content digest so two `obf_str!` / `obf_bytes!`
-/// expansions on the same line or inside the same macro never share a keystream.
 pub const fn site_and_content_hash(loc: &[u8], content: &[u8]) -> u64 {
     let mut h = location_hash(loc) ^ ((content.len() as u64).wrapping_mul(OBF_WEYL));
     let mut i = 0;
@@ -102,9 +100,8 @@ macro_rules! obf_str {
             concat!(file!(), ":", line!(), ":", column!()).as_bytes(),
             RAW,
         );
-        const SEED: u64 = LOC_HASH
-            ^ $crate::shield_gen::SHIELD_BUILD_SALT
-            ^ $crate::shield_gen::OBF_STR_DOMAIN;
+        const SEED: u64 =
+            LOC_HASH ^ $crate::shield_gen::SHIELD_BUILD_SALT ^ $crate::shield_gen::OBF_STR_DOMAIN;
         const SEED_ROT: u32 = (((LOC_HASH >> 5) as u32) % 53) + 5;
         const SEED_C: u64 = LOC_HASH.rotate_left(19) ^ $crate::shield_gen::OBF_WEYL;
         const SEED_B: u64 = LOC_HASH.rotate_right(11) ^ $crate::shield_gen::OBF_MUL_A;
@@ -126,9 +123,8 @@ macro_rules! obf_bytes {
             concat!(file!(), ":", line!(), ":", column!()).as_bytes(),
             RAW,
         );
-        const SEED: u64 = LOC_HASH
-            ^ $crate::shield_gen::SHIELD_BUILD_SALT
-            ^ $crate::shield_gen::OBF_BYTES_DOMAIN;
+        const SEED: u64 =
+            LOC_HASH ^ $crate::shield_gen::SHIELD_BUILD_SALT ^ $crate::shield_gen::OBF_BYTES_DOMAIN;
         const SEED_ROT: u32 = (((LOC_HASH >> 7) as u32) % 53) + 5;
         const SEED_C: u64 = LOC_HASH.rotate_left(29) ^ $crate::shield_gen::OBF_WEYL;
         const SEED_B: u64 = LOC_HASH.rotate_right(17) ^ $crate::shield_gen::OBF_MUL_B;
@@ -176,7 +172,6 @@ mod tests {
         let key = crate::obf_bytes!([1u8, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(&*key, &[1, 2, 3, 4, 5, 6, 7, 8]);
 
-        // Distinct content on same site hash yields distinct seeds
         assert_ne!(
             site_and_content_hash(b"same:1:1", b"alpha"),
             site_and_content_hash(b"same:1:1", b"bravo")
