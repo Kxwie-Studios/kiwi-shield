@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod cff;
 mod literals;
 mod mba;

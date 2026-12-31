@@ -1,8 +1,6 @@
-#[cfg(not(debug_assertions))]
-use crate::anti_debug::FLAG_WATCHDOG_FROZEN;
 use crate::anti_debug::{
     hide_current_thread_from_debugger, probe_debug_flags, probe_soft_telemetry_flags,
-    FLAG_IAT_HOOKED, FLAG_NTDLL_HOOKED, FLAG_RDATA_TAMPER,
+    FLAG_IAT_HOOKED, FLAG_NTDLL_HOOKED, FLAG_RDATA_TAMPER, FLAG_WATCHDOG_FROZEN,
 };
 use crate::pe_integrity::{capture_live_pe_integrity, PeIntegritySnapshot};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -389,6 +387,33 @@ impl IntegrityWatchdog {
         self.heartbeat_chain.load(Ordering::Acquire)
     }
 
+    pub fn live_epoch(&self) -> u64 {
+        match self.read_beat_snapshot() {
+            Some(snap) => core::hint::black_box(snap.beat_no ^ snap.chain_val),
+            None => 0,
+        }
+    }
+
+    pub fn wait_next_epoch(&self, timeout: Duration) -> Option<u64> {
+        if self.ping_watchdog(timeout) {
+            Some(self.live_epoch())
+        } else {
+            None
+        }
+    }
+
+    pub fn live_health_poison(&self) -> u64 {
+        let alive = matches!(self.join_handle, Some(ref h) if !h.is_finished());
+        let tamper = self.latched_tamper_mask.load(Ordering::SeqCst);
+        let chain_ok = alive && self.verify_chain_and_ticks(30_000);
+        let frozen_bit = if chain_ok { 0 } else { FLAG_WATCHDOG_FROZEN };
+        let combined = core::hint::black_box(tamper | frozen_bit);
+        let nz = (combined | combined.wrapping_neg()) >> 63;
+        let mask = 0u64.wrapping_sub(nz);
+        let chain_mix = self.heartbeat_chain.load(Ordering::Acquire).rotate_left(13);
+        core::hint::black_box(((combined ^ chain_mix) | 1) & mask)
+    }
+
     pub fn is_frozen_fast(&self) -> bool {
         match self.join_handle {
             None => {
@@ -496,5 +521,17 @@ mod tests {
         wd.forge_heartbeat_for_test(1, 1);
         assert!(wd.is_frozen_fast());
         assert!(wd.is_frozen());
+        assert_ne!(wd.live_health_poison(), 0);
+    }
+
+    #[test]
+    fn watchdog_live_epoch_advances_and_health_poison_stays_zero_when_clean() {
+        let live = capture_live_pe_integrity().expect("live pe");
+        let wd = IntegrityWatchdog::spawn(live.text_blake3, live.rdata_blake3, 0, Some(live));
+        let e1 = wd.wait_next_epoch(Duration::from_secs(3)).expect("epoch 1");
+        let e2 = wd.wait_next_epoch(Duration::from_secs(3)).expect("epoch 2");
+        assert_ne!(e1, 0);
+        assert_ne!(e1, e2);
+        assert_eq!(wd.live_health_poison(), 0);
     }
 }

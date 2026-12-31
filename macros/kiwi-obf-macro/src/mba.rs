@@ -172,6 +172,43 @@ enum MbaOp {
     Or,
 }
 
+fn emit_mem_bounce_tokens(
+    ty: IntTy,
+    val_ident: Ident,
+    idx_expr: TokenStream2,
+    slot_salt: u64,
+    mem_mask: u64,
+    mem_mask_hi: u64,
+) -> TokenStream2 {
+    let ty_ident = ty.ident();
+    match ty {
+        IntTy::U128 | IntTy::I128 => quote! {
+            let __kw_slot0: usize = (((#idx_expr) ^ #slot_salt) & 3u64) as usize;
+            let __kw_slot1: usize = (__kw_slot0 + 1usize) & 3usize;
+            let __kw_raw128: u128 = #val_ident as u128;
+            __kw_mptr[__kw_slot0].store(
+                (__kw_raw128 as u64) ^ #mem_mask,
+                ::core::sync::atomic::Ordering::Relaxed,
+            );
+            __kw_mptr[__kw_slot1].store(
+                ((__kw_raw128 >> 64) as u64) ^ #mem_mask_hi,
+                ::core::sync::atomic::Ordering::Relaxed,
+            );
+            let __kw_lo64: u64 = __kw_mptr[__kw_slot0].load(::core::sync::atomic::Ordering::Relaxed) ^ #mem_mask;
+            let __kw_hi64: u64 = __kw_mptr[__kw_slot1].load(::core::sync::atomic::Ordering::Relaxed) ^ #mem_mask_hi;
+            let #val_ident: #ty_ident = (((__kw_hi64 as u128) << 64) | (__kw_lo64 as u128)) as #ty_ident;
+        },
+        _ => quote! {
+            let __kw_slot: usize = (((#idx_expr) ^ #slot_salt) & 3u64) as usize;
+            __kw_mptr[__kw_slot].store(
+                (#val_ident as u64) ^ #mem_mask,
+                ::core::sync::atomic::Ordering::Relaxed,
+            );
+            let #val_ident: #ty_ident = (__kw_mptr[__kw_slot].load(::core::sync::atomic::Ordering::Relaxed) ^ #mem_mask) as #ty_ident;
+        },
+    }
+}
+
 fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroRng) -> Expr {
     let ty_ident = ty.ident();
     let k_raw = ((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128);
@@ -179,13 +216,39 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
     let k_lit = ty.lit_tokens(k_raw);
     let k2_lit = ty.lit_tokens(k2_raw);
     let variant = (rng.next_u64() % 4) as u8;
+    let d0 = rng.next_u64();
+    let d1 = rng.next_u64();
+    let d2 = rng.next_u64();
+    let d3 = rng.next_u64();
+    let in_salt = rng.next_odd_u64();
+    let in_mask = rng.next_odd_u64();
+    let in_mask_hi = rng.next_odd_u64();
+    let out_salt = rng.next_odd_u64();
+    let out_mask = rng.next_odd_u64();
+    let out_mask_hi = rng.next_odd_u64();
+    let l_ident = Ident::new("__kw_l", Span::call_site());
+    let out_ident = Ident::new("__kw_out", Span::call_site());
+    let in_bounce = emit_mem_bounce_tokens(
+        ty,
+        l_ident,
+        quote! { __kw_r as u64 },
+        in_salt,
+        in_mask,
+        in_mask_hi,
+    );
+    let out_bounce = emit_mem_bounce_tokens(
+        ty,
+        out_ident,
+        quote! { (__kw_l as u64) ^ (__kw_r as u64) },
+        out_salt,
+        out_mask,
+        out_mask_hi,
+    );
 
-    let body: TokenStream2 = match op {
+    let core_body: TokenStream2 = match op {
         MbaOp::Add => match variant {
             0 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_b0: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_k);
                     let __kw_b1: #ty_ident = ::core::hint::black_box((__kw_l & __kw_k).wrapping_shl(1));
@@ -197,8 +260,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             1 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_x: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_r);
                     let __kw_a: #ty_ident = ::core::hint::black_box(__kw_l & __kw_r);
@@ -214,8 +275,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             2 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_z: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_t0: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_z);
                     let __kw_t1: #ty_ident = ::core::hint::black_box(__kw_r | __kw_z);
@@ -231,8 +290,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
                 if let Some((m_lit, inv_lit)) = odd_pair_for_ty(ty, rng) {
                     quote! {
                         {
-                            let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                            let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                             let __kw_m: #ty_ident = ::core::hint::black_box(#m_lit);
                             let __kw_inv: #ty_ident = ::core::hint::black_box(#inv_lit);
                             let __kw_ml: #ty_ident = ::core::hint::black_box(__kw_l.wrapping_mul(__kw_m));
@@ -246,8 +303,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
                 } else {
                     quote! {
                         {
-                            let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                            let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                             let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                             let __kw_b0: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_k);
                             let __kw_b1: #ty_ident = ::core::hint::black_box((__kw_l & __kw_k).wrapping_shl(1));
@@ -263,8 +318,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
         MbaOp::Sub => match variant {
             0 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_x: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_r);
                     let __kw_a: #ty_ident = ::core::hint::black_box(__kw_l & __kw_r);
@@ -276,8 +329,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             1 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_a0: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_k);
                     let __kw_a1: #ty_ident = ::core::hint::black_box((__kw_l & __kw_k).wrapping_shl(1));
@@ -290,8 +341,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             2 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_t0: #ty_ident = ::core::hint::black_box(__kw_l & !__kw_r);
                     let __kw_t1: #ty_ident = ::core::hint::black_box((!__kw_l) & __kw_r);
                     let __kw_nz: #ty_ident = ::core::hint::black_box(__kw_t0 & __kw_t1)
@@ -303,8 +352,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
                 if let Some((m_lit, inv_lit)) = odd_pair_for_ty(ty, rng) {
                     quote! {
                         {
-                            let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                            let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                             let __kw_m: #ty_ident = ::core::hint::black_box(#m_lit);
                             let __kw_inv: #ty_ident = ::core::hint::black_box(#inv_lit);
                             let __kw_ml: #ty_ident = ::core::hint::black_box(__kw_l.wrapping_mul(__kw_m));
@@ -318,8 +365,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
                 } else {
                     quote! {
                         {
-                            let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                            let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                             let __kw_t0: #ty_ident = ::core::hint::black_box(__kw_l & !__kw_r);
                             let __kw_t1: #ty_ident = ::core::hint::black_box((!__kw_l) & __kw_r);
                             ::core::hint::black_box(__kw_t0.wrapping_sub(__kw_t1))
@@ -330,8 +375,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
         },
         MbaOp::Mul => quote! {
             {
-                let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                 let __kw_k1: #ty_ident = ::core::hint::black_box(#k_lit);
                 let __kw_k2: #ty_ident = ::core::hint::black_box(#k2_lit);
                 let __kw_lp: #ty_ident = ::core::hint::black_box(__kw_l.wrapping_add(__kw_k1));
@@ -346,8 +389,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
         MbaOp::Xor => match variant {
             0 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_o: #ty_ident = ::core::hint::black_box(__kw_l | __kw_r);
                     let __kw_a: #ty_ident = ::core::hint::black_box(__kw_l & __kw_r);
@@ -360,8 +401,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             1 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_a: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_k);
                     let __kw_b: #ty_ident = ::core::hint::black_box(__kw_r ^ __kw_k);
@@ -372,8 +411,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             2 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_a: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_k);
                     let __kw_b: #ty_ident = ::core::hint::black_box(__kw_r ^ __kw_k);
@@ -384,8 +421,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             _ => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_t0: #ty_ident = ::core::hint::black_box(__kw_l & !__kw_r);
                     let __kw_t1: #ty_ident = ::core::hint::black_box((!__kw_l) & __kw_r);
                     ::core::hint::black_box(__kw_t0.wrapping_add(__kw_t1))
@@ -395,8 +430,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
         MbaOp::And => match variant {
             0 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_s: #ty_ident = ::core::hint::black_box(__kw_l.wrapping_add(__kw_r));
                     let __kw_o: #ty_ident = ::core::hint::black_box(__kw_l | __kw_r);
@@ -409,8 +442,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             1 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_nl: #ty_ident = ::core::hint::black_box(!__kw_l);
                     let __kw_o: #ty_ident = ::core::hint::black_box(__kw_nl | __kw_r);
@@ -421,8 +452,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             _ => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_o: #ty_ident = ::core::hint::black_box(__kw_l | __kw_r);
                     let __kw_x: #ty_ident = ::core::hint::black_box(__kw_l ^ __kw_r);
                     ::core::hint::black_box(__kw_o.wrapping_sub(__kw_x))
@@ -432,8 +461,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
         MbaOp::Or => match variant {
             0 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_s: #ty_ident = ::core::hint::black_box(__kw_l.wrapping_add(__kw_r));
                     let __kw_a: #ty_ident = ::core::hint::black_box(__kw_l & __kw_r);
@@ -445,8 +472,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             1 => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_k: #ty_ident = ::core::hint::black_box(#k_lit);
                     let __kw_d: #ty_ident = ::core::hint::black_box(__kw_l & !__kw_r);
                     let __kw_nz: #ty_ident = ::core::hint::black_box(__kw_d & ((!__kw_l) & __kw_r))
@@ -456,8 +481,6 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
             },
             _ => quote! {
                 {
-                    let __kw_l: #ty_ident = ::core::hint::black_box(#lhs);
-                    let __kw_r: #ty_ident = ::core::hint::black_box(#rhs);
                     let __kw_nl: #ty_ident = ::core::hint::black_box(!__kw_l);
                     let __kw_nr: #ty_ident = ::core::hint::black_box(!__kw_r);
                     let __kw_s: #ty_ident = ::core::hint::black_box(__kw_nl.wrapping_add(__kw_nr));
@@ -468,7 +491,27 @@ fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroR
         },
     };
 
-    syn::parse2(body).expect("valid generated MBA expression")
+    let wrapped = quote! {
+        {
+            let __kw_mem: [::core::sync::atomic::AtomicU64; 4] = [
+                ::core::sync::atomic::AtomicU64::new(#d0),
+                ::core::sync::atomic::AtomicU64::new(#d1),
+                ::core::sync::atomic::AtomicU64::new(#d2),
+                ::core::sync::atomic::AtomicU64::new(#d3),
+            ];
+            let __kw_mptr = ::core::hint::black_box(&__kw_mem);
+            let __kw_l_in: #ty_ident = ::core::hint::black_box(#lhs);
+            let __kw_r_in: #ty_ident = ::core::hint::black_box(#rhs);
+            let __kw_l: #ty_ident = __kw_l_in;
+            let __kw_r: #ty_ident = __kw_r_in;
+            #in_bounce
+            let __kw_out: #ty_ident = #core_body;
+            #out_bounce
+            ::core::hint::black_box(__kw_out)
+        }
+    };
+
+    syn::parse2(wrapped).expect("valid generated MBA expression")
 }
 
 struct TypeEnv {
@@ -942,6 +985,8 @@ mod tests {
         let after = quote::ToTokens::to_token_stream(&f.block).to_string();
         assert_ne!(before, after);
         assert!(after.contains("__kw_l"));
+        assert!(after.contains("AtomicU64"));
+        assert!(after.contains("Relaxed"));
 
         let mut g: syn::ItemFn = syn::parse_quote! {
             fn gen_add<T: core::ops::Add<Output = T>>(a: T, b: T) -> T {

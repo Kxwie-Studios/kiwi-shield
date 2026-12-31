@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.0
+
+### Added
+- **Aliased safe atomic memory bounces in `#[kiwi_obf(mba)]` (`kiwi-obf-macro`)**: Enforced `#![forbid(unsafe_code)]` on `kiwi-obf-macro` and updated `build_mba_expr` to evaluate operands once and bracket every rewritten integer operation (8-bit through 128-bit signed/unsigned) with dynamic-index `[AtomicU64; 4]` stack scratchpad store/load bounces behind `core::hint::black_box(&__kw_mem)`, surviving `-O3` into real x86_64 memory instructions that block pure-SSA MBA simplifiers.
+- **Concurrent interlocked VM attestation and live watchdog epoch coupling (`src/watchdog.rs`, `src/lib.rs`)**: Upgraded `ShieldRuntime::attest_execution` to `kiwi-vm` v2.1.0 `execute_interlocked_bound` (2 concurrent OS threads exchanging per-epoch S-box-ARX tokens). Added `IntegrityWatchdog::live_epoch`, `wait_next_epoch`, `live_health_poison`, and `ShieldRuntime::watchdog_live_epoch`, mixing live seqlock chain health branchlessly into `probe_integrity_poison`, `derive_attested_release_key`, and `unseal_attested_secret` so freezing, killing, or forging the watchdog thread silently diverges derived keys.
+
 ## v2.0.0
 
 ### Added

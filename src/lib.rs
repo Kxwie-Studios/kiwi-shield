@@ -908,6 +908,7 @@ impl ShieldRuntime {
                     if self.watchdog.is_frozen() {
                         dbg_mask |= anti_debug::FLAG_WATCHDOG_FROZEN;
                     }
+                    dbg_mask |= self.watchdog.live_health_poison();
                     if iat_suspects > 0 {
                         dbg_mask |= anti_debug::FLAG_IAT_HOOKED;
                     }
@@ -949,7 +950,7 @@ impl ShieldRuntime {
             runtime_flags: dbg_mask,
         };
         let mut vm = self.vm.lock().unwrap_or_else(|e| e.into_inner());
-        vm.execute_dual_bound(&self.policy_prog_a, &self.policy_prog_b, &inputs, &ctx)
+        vm.execute_interlocked_bound(&self.policy_prog_a, &self.policy_prog_b, &inputs, &ctx)
     }
 
     pub fn compute_vm_attest_mac(
@@ -1032,8 +1033,12 @@ impl ShieldRuntime {
         )
     }
 
+    pub fn watchdog_live_epoch(&self) -> u64 {
+        self.watchdog.live_epoch()
+    }
+
     pub fn probe_integrity_poison(&self, acc: &mut u64) {
-        let mut fault: u64 = self.watchdog.tamper_mask();
+        let mut fault: u64 = self.watchdog.tamper_mask() | self.watchdog.live_health_poison();
         fault |= u64::from(self.watchdog.is_frozen_fast()) << 15;
         fault |= anti_re::probe_re_environment();
 
@@ -1091,7 +1096,7 @@ impl ShieldRuntime {
     ) -> Zeroizing<[u8; 32]> {
         let expected_prog = self.policy_program_digest();
         let mut expected_ctx = self.build_execution_context(session_nonce);
-        expected_ctx.runtime_flags = poison_acc;
+        expected_ctx.runtime_flags = poison_acc | self.watchdog.live_health_poison();
         proof.derive_release_key(domain, &expected_prog, &expected_ctx)
     }
 
@@ -1105,7 +1110,7 @@ impl ShieldRuntime {
     ) -> Zeroizing<[u8; 32]> {
         let expected_prog = self.policy_program_digest();
         let mut expected_ctx = self.build_execution_context(session_nonce);
-        expected_ctx.runtime_flags = poison_acc;
+        expected_ctx.runtime_flags = poison_acc | self.watchdog.live_health_poison();
         proof.unseal_secret_with_proof(sealed_secret, domain, &expected_prog, &expected_ctx)
     }
 
@@ -1419,5 +1424,11 @@ mod tests {
             payload_sha,
             now as i64 + 5
         ));
+
+        let k_clean = rt.derive_attested_release_key(&vm_ok, b"wd-couple-v21", 0xCAFE, 0);
+        assert_ne!(rt.watchdog_live_epoch(), 0);
+        rt.watchdog.forge_heartbeat_for_test(1, 0xBAD);
+        let k_forged_wd = rt.derive_attested_release_key(&vm_ok, b"wd-couple-v21", 0xCAFE, 0);
+        assert_ne!(*k_clean, *k_forged_wd);
     }
 }
