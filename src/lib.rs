@@ -902,10 +902,10 @@ impl ShieldRuntime {
                 }
             },
             1 => {
-                dbg_mask = anti_debug::probe_debug_flags(hook_suspects) | self.watchdog.tamper_mask();
+                dbg_mask = anti_debug::probe_debug_flags_fast(hook_suspects) | self.watchdog.tamper_mask();
                 #[cfg(not(debug_assertions))]
                 {
-                    if self.watchdog.is_frozen() {
+                    if self.watchdog.is_frozen_fast() {
                         dbg_mask |= anti_debug::FLAG_WATCHDOG_FROZEN;
                     }
                     dbg_mask |= self.watchdog.live_health_poison();
@@ -917,10 +917,6 @@ impl ShieldRuntime {
                     }
                     if slack_or_cfg {
                         dbg_mask |= watchdog::WATCHDOG_FLAG_TEXT_DRIFT;
-                    }
-                    let mon = self.check_execution_monitor_guard();
-                    if mon.blocked || mon.flags != 0 {
-                        dbg_mask |= monitor_flags_to_tamper_mask(mon.flags);
                     }
                 }
                 #[cfg(debug_assertions)]

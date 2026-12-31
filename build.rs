@@ -606,6 +606,19 @@ fn main() {
         *b = cff_nib[shifted] ^ cff_nib_mb;
     }
 
+    let mut cff_sbox_raw = [0u8; 256];
+    for (i, slot) in cff_sbox_raw.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    rng.shuffle(&mut cff_sbox_raw);
+    let mut cff_sbox256_s0 = [0u8; 256];
+    let mut cff_sbox256_s1 = [0u8; 256];
+    for i in 0..256usize {
+        let m = rng.next_u8();
+        cff_sbox256_s0[i] = m;
+        cff_sbox256_s1[i] = cff_sbox_raw[i] ^ m;
+    }
+
     let wd_jitter_seed = rng.next_odd_u64();
     let wd_jitter_mul = rng.next_odd_u64();
 
@@ -713,6 +726,8 @@ fn main() {
          pub const CFF_PB3: u64 = 0x{cff_pb3:016X};\n\
          pub static CFF_SBOX_A: [u8; 16] = {cff_sbox_a:?};\n\
          pub static CFF_SBOX_B: [u8; 16] = {cff_sbox_b:?};\n\
+         pub static CFF_SBOX256_S0: [u8; 256] = {cff_sbox256_s0:?};\n\
+         pub static CFF_SBOX256_S1: [u8; 256] = {cff_sbox256_s1:?};\n\
          pub const CFF_NIB_MA: u8 = 0x{cff_nib_ma:02X};\n\
          pub const CFF_NIB_MB: u8 = 0x{cff_nib_mb:02X};\n\
          pub const WD_JITTER_SEED: u64 = 0x{wd_jitter_seed:016X};\n\

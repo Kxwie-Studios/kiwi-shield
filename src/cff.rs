@@ -1,7 +1,7 @@
 use crate::shield_gen::{
-    CFF_MASK_ROT, CFF_MUL_A, CFF_MUL_B, CFF_NIB_MA, CFF_NIB_MB, CFF_NOISE_MUL, CFF_PA0, CFF_PA1,
-    CFF_PA2, CFF_PA3, CFF_PB0, CFF_PB1, CFF_PB2, CFF_PB3, CFF_PRED_VARIANT, CFF_SBOX_A, CFF_SBOX_B,
-    CFF_WEYL, SHIELD_CFF_SALT,
+    CFF_MASK_ROT, CFF_MUL_A, CFF_MUL_B, CFF_NOISE_MUL, CFF_PA0, CFF_PA1, CFF_PA2, CFF_PA3, CFF_PB0,
+    CFF_PB1, CFF_PB2, CFF_PB3, CFF_PRED_VARIANT, CFF_SBOX256_S0, CFF_SBOX256_S1, CFF_WEYL,
+    SHIELD_CFF_SALT,
 };
 
 #[inline(always)]
@@ -45,45 +45,53 @@ fn bij_feistel(z: u64, m1: u64, m2: u64) -> u64 {
 }
 
 #[inline(always)]
+fn sbox_sub_byte(p0: &[u8; 256], p1: &[u8; 256], v: u64, pos: u32) -> u64 {
+    let sh = pos * 8;
+    let idx = ((v >> sh) & 0xFF) as usize;
+    let b = (p0[idx] ^ p1[idx]) as u64;
+    (v & !(0xFFu64 << sh)) | (b << sh)
+}
+
+#[inline(always)]
+fn sbox_spn64(u: u64, m1: u64, m2: u64) -> u64 {
+    let p0 = core::hint::black_box(&CFF_SBOX256_S0);
+    let p1 = core::hint::black_box(&CFF_SBOX256_S1);
+    let mut v = core::hint::black_box(u)
+        .wrapping_mul(m1 | 1)
+        .wrapping_add(CFF_WEYL);
+    v = sbox_sub_byte(p0, p1, v, 0);
+    v = sbox_sub_byte(p0, p1, v, 3);
+    v ^= v >> 19;
+    v = core::hint::black_box(v)
+        .wrapping_mul(m2 | 1)
+        .wrapping_add(SHIELD_CFF_SALT);
+    v = sbox_sub_byte(p0, p1, v, 1);
+    v = sbox_sub_byte(p0, p1, v, 5);
+    v ^= v >> 23;
+    core::hint::black_box(v)
+}
+
+#[inline(always)]
 pub fn opaque_always_true(x: u64) -> bool {
     let v = core::hint::black_box(x ^ SHIELD_CFF_SALT);
-    let ok = match CFF_PRED_VARIANT {
+    let ok = match CFF_PRED_VARIANT & 1 {
         0 => {
             let pa = eval_poly_a(v);
             let pb = eval_poly_b(v);
-            bij_feistel(pa, CFF_MUL_A, CFF_MUL_B) != bij_feistel(pb, CFF_MUL_A, CFF_MUL_B)
-        }
-        1 => {
-            let p = eval_poly_a(v);
-            let mut lhs = 0u64;
-            let mut rhs = 0u64;
-            let mut n = 0u32;
-            while n < 16 {
-                let nib = ((p >> (n * 4)) & 0x0F) as usize;
-                let va = (core::hint::black_box(CFF_SBOX_A[nib]) ^ CFF_NIB_MA) as u64;
-                let vb = (core::hint::black_box(CFF_SBOX_B[nib]) ^ CFF_NIB_MB) as u64;
-                lhs |= va << (n * 4);
-                rhs |= vb << (n * 4);
-                n += 1;
-            }
-            (lhs ^ CFF_WEYL).wrapping_mul(CFF_MUL_A) != (rhs ^ CFF_WEYL).wrapping_mul(CFF_MUL_A)
-        }
-        2 => {
-            let pa = eval_poly_a(v);
-            let pb = eval_poly_b(v);
-            let fa = (pa ^ (pa >> 27))
-                .wrapping_mul(CFF_NOISE_MUL | 1)
-                .rotate_left(19);
-            let fb = (pb ^ (pb >> 27))
-                .wrapping_mul(CFF_NOISE_MUL | 1)
-                .rotate_left(19);
-            fa != fb
+            sbox_spn64(pa, CFF_MUL_A, CFF_MUL_B) != sbox_spn64(pb, CFF_MUL_A, CFF_MUL_B)
         }
         _ => {
-            let w = bij_feistel(v, CFF_NOISE_MUL, CFF_MUL_A);
-            let pa = eval_poly_a(w);
-            let pb = eval_poly_b(w);
-            bij_feistel(pa, CFF_MUL_B, CFF_NOISE_MUL) != bij_feistel(pb, CFF_MUL_B, CFF_NOISE_MUL)
+            let pa = eval_poly_a(v);
+            let pb = eval_poly_b(v);
+            sbox_spn64(
+                bij_feistel(pa, CFF_MUL_A, CFF_NOISE_MUL),
+                CFF_MUL_B,
+                CFF_MUL_A,
+            ) != sbox_spn64(
+                bij_feistel(pb, CFF_MUL_A, CFF_NOISE_MUL),
+                CFF_MUL_B,
+                CFF_MUL_A,
+            )
         }
     };
     core::hint::black_box(ok)

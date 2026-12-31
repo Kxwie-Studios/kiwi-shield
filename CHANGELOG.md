@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.2.0
+
+### Changed
+- **2-share 256-byte `.rdata` S-box SPN opaque predicates (`kiwi-obf-macro`, `build.rs`, `src/cff.rs`)**: Replaced pure-algebraic degree-3 polynomial and affine opaque predicates with 2-share Fisher-Yates `.rdata` S-box SPN and Feistel bijections behind `black_box` (preserving `#![forbid(unsafe_code)]` on `kiwi-obf-macro`), dropping Z3 opaque cracks across `#[kiwi_obf]`, `#[kiwi_obf(heavy)]`, and `obf_opaque_true!` from `13/107` down to `0/105` (with 44 SMT solver timeouts) and removing the remaining SplitMix golden-ratio constant in `src/obf.rs`.
+- **Background OS-sweep offloading and zero-copy PE section hashing (`src/anti_debug.rs`, `src/watchdog.rs`, `src/pe_integrity.rs`, `src/lib.rs`)**: Split fast synchronous debug probes (`probe_debug_flags_fast`) from heavy OS-wide `monitor_guard` process/window/driver/ETW sweeps now run on `IntegrityWatchdog` via `latched_tamper_mask`, added `section_needs_patch()` to hash untouched sections like `.text` directly in place without heap copy, and cached per-call `VirtualQuery` regions in `verify_iat_integrity`. Full `attest_execution` latency dropped 29x from `32.97 ms` (`30 ops/s`) to `1.13 ms` (`887 ops/s`), updated alongside `kiwi-vm` v2.2.0.
+
 ## v2.1.0
 
 ### Added

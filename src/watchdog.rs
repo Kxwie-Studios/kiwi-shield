@@ -173,6 +173,10 @@ impl IntegrityWatchdog {
                                 hard_mask |= FLAG_NTDLL_HOOKED;
                             }
                             hard_mask |= probe_debug_flags(snap.inline_hook_suspects);
+                            let mon = crate::monitor_guard::check_active_monitors(false);
+                            if mon.blocked || mon.flags != 0 {
+                                hard_mask |= crate::monitor_flags_to_tamper_mask(mon.flags);
+                            }
 
                             if snap.ntdll_hook_suspects > 0 {
                                 soft_mask |= FLAG_NTDLL_HOOKED;

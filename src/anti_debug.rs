@@ -762,6 +762,142 @@ pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn check_current_thread_hardware_breakpoints() -> bool {
+    use core::ffi::c_void;
+    use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FLAGS};
+    use windows::Win32::System::Threading::GetCurrentThread;
+
+    type NtGetCtxFn = unsafe extern "system" fn(*mut c_void, *mut CONTEXT) -> i32;
+    let Some(raw_ctx) = crate::api_resolver::resolve_export_by_hash(
+        crate::mod_hash!("ntdll.dll"),
+        crate::api_hash!("NtGetContextThread"),
+    ) else {
+        return false;
+    };
+    let nt_get_ctx: NtGetCtxFn = core::mem::transmute(raw_ctx);
+    let ctx_dbg_flags = kiwi_obf_macro::obf_u32!(0x0010_0010);
+    let mut ctx: CONTEXT = core::mem::zeroed();
+    ctx.ContextFlags = CONTEXT_FLAGS(ctx_dbg_flags);
+    nt_get_ctx(GetCurrentThread().0, &mut ctx) == 0
+        && ((ctx.Dr0 | ctx.Dr1 | ctx.Dr2 | ctx.Dr3) != 0 || (ctx.Dr7 & 0xFF) != 0)
+}
+
+#[cfg(windows)]
+pub fn probe_debug_flags_fast(_inline_hook_suspects: u32) -> u64 {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut mask = 0u64;
+
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let peb = crate::api_resolver::current_peb();
+            if !peb.is_null() {
+                if *peb.add(2) != 0 {
+                    mask |= FLAG_IS_DEBUGGER_PRESENT;
+                }
+                let nt_global_off = kiwi_obf_macro::obf_u32!(0xBC) as usize;
+                let nt_global_flag = u32::from_le_bytes(core::ptr::read_unaligned(
+                    peb.add(nt_global_off) as *const [u8; 4],
+                ));
+                if (nt_global_flag & 0x70) != 0 {
+                    mask |= FLAG_PEB_NT_GLOBAL_FLAG;
+                }
+            }
+        }
+
+        type NtQueryInfoFn =
+            unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+        let nt_query_fallback: Option<NtQueryInfoFn> = crate::api_resolver::resolve_export_by_hash(
+            crate::mod_hash!("ntdll.dll"),
+            crate::api_hash!("NtQueryInformationProcess"),
+        )
+        .map(|raw_fn| core::mem::transmute(raw_fn));
+
+        let call_qip = |cls: u32, buf: *mut c_void, len: u32, out_len: *mut u32| -> Option<i32> {
+            let proc_h = GetCurrentProcess().0;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(st) = crate::syscall::indirect_nt_query_information_process(
+                proc_h, cls, buf, len, out_len,
+            ) {
+                return Some(st);
+            }
+            nt_query_fallback.map(|f| f(proc_h, cls, buf, len, out_len))
+        };
+
+        let mut ret_len: u32 = 0;
+
+        let cls_port = kiwi_obf_macro::obf_u32!(0x07);
+        let mut debug_port: usize = 0;
+        if call_qip(
+            cls_port,
+            (&mut debug_port as *mut usize).cast(),
+            core::mem::size_of::<usize>() as u32,
+            &mut ret_len,
+        ) == Some(0)
+            && debug_port != 0
+        {
+            mask |= FLAG_NT_DEBUG_PORT;
+        }
+
+        let cls_flags = kiwi_obf_macro::obf_u32!(0x1F);
+        let mut debug_flags: u32 = 1;
+        if call_qip(
+            cls_flags,
+            (&mut debug_flags as *mut u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        ) == Some(0)
+            && debug_flags == 0
+        {
+            mask |= FLAG_NT_DEBUG_FLAGS;
+        }
+
+        let cls_obj = kiwi_obf_macro::obf_u32!(0x1E);
+        let mut dbg_obj: usize = 0;
+        if let Some(st_obj) = call_qip(
+            cls_obj,
+            (&mut dbg_obj as *mut usize).cast(),
+            core::mem::size_of::<usize>() as u32,
+            &mut ret_len,
+        ) {
+            if st_obj == 0 {
+                if dbg_obj != 0 {
+                    let _ = CloseHandle(HANDLE(dbg_obj as *mut c_void));
+                }
+                mask |= FLAG_NT_DEBUG_OBJECT;
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if check_current_thread_hardware_breakpoints() {
+            mask |= FLAG_HARDWARE_BREAKPOINT;
+        }
+    }
+
+    if check_text_page_rwx_tamper() {
+        mask |= FLAG_TEXT_PAGE_RWX;
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let _ = mask;
+        0
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        mask
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_debug_flags_fast(_inline_hook_suspects: u32) -> u64 {
+    0
+}
+
 #[cfg(not(windows))]
 pub fn probe_debug_flags(_inline_hook_suspects: u32) -> u64 {
     0

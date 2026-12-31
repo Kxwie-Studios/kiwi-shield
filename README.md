@@ -9,7 +9,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
-    Combines AST control-flow flattening (<code>#[kiwi_obf]</code>), aliased-memory AST mixed boolean-arithmetic rewriting, and zero-heap stack string decryption with Windows runtime integrity checks: PEB API resolution, indirect syscalls, multi-factor PE vault v2, live watchdog epoch coupling, TPM 2.0 DPoP, and concurrent 2-thread <code>kiwi-vm</code> v2.1.0 attestation.
+    Combines AST control-flow flattening (<code>#[kiwi_obf]</code>), aliased-memory AST mixed boolean-arithmetic rewriting, and zero-heap stack string decryption with Windows runtime integrity checks: PEB API resolution, indirect syscalls, multi-factor PE vault v2, live watchdog epoch coupling, TPM 2.0 DPoP, and concurrent 2-thread <code>kiwi-vm</code> v2.2.0 attestation.
   </p>
   <p>
     <a href="https://github.com/Kxwie-Studios/kiwi-shield/releases/latest">Releases</a> ·
@@ -44,7 +44,7 @@ Add `kiwi-shield` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v2.1.0" }
+kiwi-shield = { git = "https://github.com/Kxwie-Studios/kiwi-shield.git", tag = "v2.2.0" }
 ```
 
 ### Sealing a Windows PE32+ executable (`kiwi-shield-seal`)

@@ -205,6 +205,39 @@ fn rva_to_file_off(sections: &[SectionRec], rva: u32) -> Option<usize> {
     None
 }
 
+fn section_needs_patch(
+    sec_rva: u32,
+    sec_len: usize,
+    reloc_bytes: &[u8],
+    zero_ranges: &[(u32, u32)],
+) -> bool {
+    let sec_start = sec_rva as u64;
+    let sec_end = sec_start.saturating_add(sec_len as u64);
+    for &(zrva, zsz) in zero_ranges {
+        if zrva != 0 && zsz != 0 {
+            let t_start = zrva as u64;
+            let t_end = t_start.saturating_add(zsz as u64);
+            if t_start < sec_end && t_end > sec_start {
+                return true;
+            }
+        }
+    }
+    let mut off = 0usize;
+    while off + 8 <= reloc_bytes.len() {
+        let page_rva = u32::from_le_bytes(reloc_bytes[off..off + 4].try_into().unwrap()) as u64;
+        let block_size =
+            u32::from_le_bytes(reloc_bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        if block_size < 8 || off.saturating_add(block_size) > reloc_bytes.len() {
+            break;
+        }
+        if page_rva < sec_end && page_rva.saturating_add(0x1000) > sec_start {
+            return true;
+        }
+        off += block_size;
+    }
+    false
+}
+
 fn zero_rva_range(buf: &mut [u8], sec_rva: u32, target_rva: u32, target_size: u32) {
     if target_rva == 0 || target_size == 0 || buf.is_empty() {
         return;
@@ -809,12 +842,17 @@ pub fn capture_live_pe_integrity() -> Result<PeIntegritySnapshot, IntegrityError
                 }
             }
 
-            let mut buf = live_slice.to_vec();
-            apply_reloc_undo(&mut buf, virtual_addr, reloc_slice, live_base);
-            for &(zrva, zsz) in &zero_ranges {
-                zero_rva_range(&mut buf, virtual_addr, zrva, zsz);
-            }
-            let digest = *blake3::hash(&buf).as_bytes();
+            let digest = if !section_needs_patch(virtual_addr, hash_len, reloc_slice, &zero_ranges)
+            {
+                *blake3::hash(live_slice).as_bytes()
+            } else {
+                let mut buf = live_slice.to_vec();
+                apply_reloc_undo(&mut buf, virtual_addr, reloc_slice, live_base);
+                for &(zrva, zsz) in &zero_ranges {
+                    zero_rva_range(&mut buf, virtual_addr, zrva, zsz);
+                }
+                *blake3::hash(&buf).as_bytes()
+            };
             if is_text {
                 text_res = Some((digest, hash_len as u32));
             } else {
@@ -924,7 +962,13 @@ unsafe fn check_iat_thunk_address(
     fn_addr: usize,
     is_security_dll: bool,
     trusted_sys_bases: &[*const u8],
+    last_region: &mut Option<(usize, usize, bool)>,
 ) -> bool {
+    if let Some((r_start, r_end, r_sec_ok)) = *last_region {
+        if fn_addr >= r_start && fn_addr < r_end && (!is_security_dll || r_sec_ok) {
+            return true;
+        }
+    }
     use windows::Win32::System::Memory::{
         VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE, PAGE_EXECUTE_READWRITE,
         PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
@@ -949,12 +993,14 @@ unsafe fn check_iat_thunk_address(
         return false;
     }
 
-    if is_security_dll && !trusted_sys_bases.is_empty() {
-        let alloc = mbi.AllocationBase as *const u8;
-        if !trusted_sys_bases.contains(&alloc) {
-            return false;
-        }
+    let sec_ok = trusted_sys_bases.is_empty()
+        || trusted_sys_bases.contains(&(mbi.AllocationBase as *const u8));
+    if is_security_dll && !sec_ok {
+        return false;
     }
+    let r_start = mbi.BaseAddress as usize;
+    let r_end = r_start.saturating_add(mbi.RegionSize);
+    *last_region = Some((r_start, r_end, sec_ok));
     true
 }
 
@@ -993,6 +1039,7 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
     ];
 
     let mut suspects = 0u32;
+    let mut last_region: Option<(usize, usize, bool)> = None;
 
     if num_dd > 1 {
         let import_dir_rva =
@@ -1044,7 +1091,8 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
                     if fn_addr == 0 {
                         break;
                     }
-                    if !check_iat_thunk_address(fn_addr, is_sec_dll, &trusted_sys) {
+                    if !check_iat_thunk_address(fn_addr, is_sec_dll, &trusted_sys, &mut last_region)
+                    {
                         suspects = suspects.saturating_add(1);
                     }
                 }
@@ -1106,7 +1154,8 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
                     if fn_addr >= own_start && fn_addr < own_end {
                         continue;
                     }
-                    if !check_iat_thunk_address(fn_addr, is_sec_dll, &trusted_sys) {
+                    if !check_iat_thunk_address(fn_addr, is_sec_dll, &trusted_sys, &mut last_region)
+                    {
                         suspects = suspects.saturating_add(1);
                     }
                 }

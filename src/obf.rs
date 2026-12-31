@@ -1,7 +1,7 @@
 use crate::shield_gen::{
     OBF_FB_MUL, OBF_INV_SBOX_S0, OBF_INV_SBOX_S1, OBF_LOC_INIT, OBF_LOC_PRIME, OBF_MUL_A,
     OBF_MUL_B, OBF_SBOX, OBF_SBOX_IDX_MASK, OBF_SHIFT_A, OBF_SHIFT_B, OBF_SHIFT_C, OBF_VARIANT,
-    OBF_WEYL,
+    OBF_WEYL, SHIELD_BUILD_SALT,
 };
 use core::fmt;
 use core::ops::Deref;
@@ -91,7 +91,7 @@ pub const fn mix_step(state: u64, idx: usize, prev_cipher: u8) -> (u64, u8) {
 #[inline(always)]
 const fn poly_state_step<const FAMILY: u8>(state: u64, idx: usize, prev: u8) -> u64 {
     let idx_term =
-        (idx as u64).wrapping_mul(OBF_WEYL ^ ((FAMILY as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        (idx as u64).wrapping_mul(OBF_WEYL ^ ((FAMILY as u64).wrapping_mul(SHIELD_BUILD_SALT | 1)));
     let fb_term = (prev as u64).wrapping_mul(OBF_FB_MUL);
     let mut z = match FAMILY {
         0 => (state ^ idx_term).rotate_left(11).wrapping_add(fb_term),
