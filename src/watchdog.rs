@@ -407,13 +407,12 @@ impl IntegrityWatchdog {
         }
 
         let valid = self.verify_chain_and_ticks(30_000);
+        #[cfg(not(debug_assertions))]
         if !valid {
-            #[cfg(not(debug_assertions))]
             self.latched_tamper_mask
                 .fetch_or(FLAG_WATCHDOG_FROZEN, Ordering::SeqCst);
-            return true;
         }
-        false
+        !valid
     }
 
     pub fn ping_watchdog(&self, timeout: Duration) -> bool {
