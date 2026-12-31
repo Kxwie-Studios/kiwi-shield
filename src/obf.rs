@@ -195,7 +195,7 @@ pub fn inline_decrypt_fixed<const N: usize>(
 }
 
 #[inline(always)]
-const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -209,14 +209,15 @@ const fn perm_step(n: usize, seed: u64) -> usize {
     if n <= 2 {
         return 1;
     }
-    let mut cand = (((seed >> 28) as usize) % (n - 1)) + 1;
-    while gcd_usize(cand, n) != 1 {
+    let n32 = n as u32;
+    let mut cand = (((seed >> 28) as u32) % (n32 - 1)) + 1;
+    while gcd_u32(cand, n32) != 1 {
         cand += 1;
-        if cand >= n {
+        if cand >= n32 {
             cand = 1;
         }
     }
-    cand
+    cand as usize
 }
 
 #[inline(always)]

@@ -1,4 +1,4 @@
-use crate::mba::rewrite_block_mba;
+use crate::mba::{rewrite_block_literals_only, rewrite_block_mba};
 use crate::predicates::emit_opaque_true;
 use crate::rng::MacroRng;
 use proc_macro::TokenStream;
@@ -78,25 +78,33 @@ impl QuadPoly {
 
     #[cfg(test)]
     fn eval(&self, x: u64) -> u64 {
-        self.a0
-            .wrapping_add(self.a1.wrapping_mul(x))
-            .wrapping_add(self.a2.wrapping_mul(x).wrapping_mul(x))
+        let t = x ^ (x >> 33);
+        let p = self
+            .a0
+            .wrapping_add(self.a1.wrapping_mul(t))
+            .wrapping_add(self.a2.wrapping_mul(t).wrapping_mul(t));
+        p ^ (p >> 35)
     }
 
     #[cfg(test)]
     fn invert(&self, y: u64) -> u64 {
-        let mut x = y.wrapping_sub(self.a0).wrapping_mul(self.a1_inv);
+        let y0 = y ^ (y >> 35);
+        let mut x = y0.wrapping_sub(self.a0).wrapping_mul(self.a1_inv);
         let mut u = self.a1_inv;
         let two_a2 = self.a2.wrapping_shl(1);
-        for step in 0..6 {
-            let fx = self.eval(x).wrapping_sub(y);
+        for step in 0..5 {
+            let fx = self
+                .a0
+                .wrapping_add(self.a1.wrapping_mul(x))
+                .wrapping_add(self.a2.wrapping_mul(x).wrapping_mul(x))
+                .wrapping_sub(y0);
             x = x.wrapping_sub(fx.wrapping_mul(u));
-            if step < 5 {
+            if step < 4 {
                 let df = self.a1.wrapping_add(two_a2.wrapping_mul(x));
                 u = u.wrapping_mul(2u64.wrapping_sub(df.wrapping_mul(u)));
             }
         }
-        x
+        x ^ (x >> 33)
     }
 }
 
@@ -156,59 +164,70 @@ impl LaneCipher {
 
         quote! {
             #[inline(always)]
+            fn __kw_p_poly(__x: u64) -> u64 {
+                let __lin: u64 = (#p0 as u64).wrapping_add((#p1 as u64).wrapping_mul(__x));
+                let __sq: u64 = ::core::hint::black_box(__x.wrapping_mul(__x));
+                __lin.wrapping_add((#p2 as u64).wrapping_mul(__sq))
+            }
+            #[inline(always)]
             fn __kw_p_enc(__x: u64) -> u64 {
-                (#p0 as u64)
-                    .wrapping_add((#p1 as u64).wrapping_mul(__x))
-                    .wrapping_add((#p2 as u64).wrapping_mul(__x).wrapping_mul(__x))
+                let __t: u64 = __x ^ (__x >> 33);
+                let __p: u64 = __kw_p_poly(__t);
+                __p ^ (__p >> 35)
             }
             #[inline(always)]
             fn __kw_p_dec(__y: u64) -> u64 {
-                let mut __x: u64 = __y.wrapping_sub(#p0 as u64).wrapping_mul(#p1_inv as u64);
+                let __y0: u64 = __y ^ (__y >> 35);
+                let mut __x: u64 = __y0.wrapping_sub(#p0 as u64).wrapping_mul(#p1_inv as u64);
                 let mut __u: u64 = #p1_inv as u64;
                 let mut __step: u32 = 0;
-                while __step < 6 {
-                    let __fx: u64 = __kw_p_enc(__x).wrapping_sub(__y);
+                while __step < 5 {
+                    let __fx: u64 = __kw_p_poly(__x).wrapping_sub(__y0);
                     __x = __x.wrapping_sub(__fx.wrapping_mul(__u));
-                    if __step < 5 {
+                    if __step < 4 {
                         let __df: u64 = (#p1 as u64).wrapping_add((#two_p2 as u64).wrapping_mul(__x));
                         __u = __u.wrapping_mul(2u64.wrapping_sub(__df.wrapping_mul(__u)));
                     }
                     __step += 1;
                 }
-                __x
+                __x ^ (__x >> 33)
             }
             #[inline(always)]
             fn __kw_f1(__x: u64) -> u64 {
                 const __SB: [u8; 16] = [#(#sb1),*];
                 let __bx: u64 = ::core::hint::black_box(__x);
+                let __mx: u64 = __bx ^ (__bx >> 33);
                 let __t: u64 = (__SB[(__bx & 15) as usize] as u64)
                     | ((__SB[((__bx >> 4) & 15) as usize] as u64) << 8)
                     | ((__SB[((__bx >> 8) & 15) as usize] as u64) << 16)
                     | ((__SB[((__bx >> 12) & 15) as usize] as u64) << 24);
-                let __poly: u64 = (#f10 as u64)
-                    .wrapping_add((#f11 as u64).wrapping_mul(__bx))
-                    .wrapping_add((#f12 as u64).wrapping_mul(__bx).wrapping_mul(__bx));
-                __poly ^ __t.wrapping_mul(#sm1 as u64).rotate_left(17)
+                let __lin: u64 = (#f10 as u64).wrapping_add((#f11 as u64).wrapping_mul(__mx));
+                let __sq: u64 = ::core::hint::black_box(__mx.wrapping_mul(__mx));
+                let __poly: u64 = __lin.wrapping_add((#f12 as u64).wrapping_mul(__sq));
+                (__poly ^ (__poly >> 35)) ^ __t.wrapping_mul(#sm1 as u64).rotate_left(17)
             }
             #[inline(always)]
             fn __kw_f2(__x: u64) -> u64 {
                 const __SB: [u8; 16] = [#(#sb2),*];
                 let __bx: u64 = ::core::hint::black_box(__x);
+                let __mx: u64 = __bx ^ (__bx >> 33);
                 let __t: u64 = (__SB[(__bx & 15) as usize] as u64)
                     | ((__SB[((__bx >> 4) & 15) as usize] as u64) << 8)
                     | ((__SB[((__bx >> 8) & 15) as usize] as u64) << 16)
                     | ((__SB[((__bx >> 12) & 15) as usize] as u64) << 24);
-                let __poly: u64 = (#f20 as u64)
-                    .wrapping_add((#f21 as u64).wrapping_mul(__bx))
-                    .wrapping_add((#f22 as u64).wrapping_mul(__bx).wrapping_mul(__bx));
-                __poly ^ __t.wrapping_mul(#sm2 as u64).rotate_right(13)
+                let __lin: u64 = (#f20 as u64).wrapping_add((#f21 as u64).wrapping_mul(__mx));
+                let __sq: u64 = ::core::hint::black_box(__mx.wrapping_mul(__mx));
+                let __poly: u64 = __lin.wrapping_add((#f22 as u64).wrapping_mul(__sq));
+                (__poly ^ (__poly >> 35)) ^ __t.wrapping_mul(#sm2 as u64).rotate_right(13)
             }
             #[inline(always)]
             fn __kw_step(__target: u64, __s0: u64, __s1: u64, __rt: u64, __salt: u64) -> (u64, u64) {
                 let __in1: u64 = __s1 ^ __s0.rotate_left(#r1) ^ __rt ^ __salt;
-                let __n1: u64 = (#q0 as u64)
-                    .wrapping_add((#q1 as u64).wrapping_mul(__in1))
-                    .wrapping_add((#q2 as u64).wrapping_mul(__in1).wrapping_mul(__in1));
+                let __m1: u64 = __in1 ^ (__in1 >> 33);
+                let __qlin: u64 = (#q0 as u64).wrapping_add((#q1 as u64).wrapping_mul(__m1));
+                let __qsq: u64 = ::core::hint::black_box(__m1.wrapping_mul(__m1));
+                let __q1: u64 = __qlin.wrapping_add((#q2 as u64).wrapping_mul(__qsq));
+                let __n1: u64 = __q1 ^ (__q1 >> 35);
                 let __l1: u64 = __target.wrapping_add(__kw_f1(__n1));
                 let __r_out: u64 = __n1 ^ __kw_f2(__l1);
                 let __l_out: u64 = __kw_p_enc(__l1 ^ __r_out.rotate_left(#r2));
@@ -3209,6 +3228,8 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     if opts.mba {
         rewrite_block_mba(&input.sig, &mut input.block, &mut rng);
+    } else {
+        rewrite_block_literals_only(&input.sig, &mut input.block, &mut rng);
     }
 
     let attrs = &input.attrs;

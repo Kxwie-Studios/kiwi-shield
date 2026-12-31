@@ -21,18 +21,12 @@ fn make_split_sbox256(rng: &mut MacroRng) -> ([u8; 256], [u8; 256]) {
     (s0, s1)
 }
 
-fn disguised_quad_pair(rng: &mut MacroRng) -> ([u64; 3], [u64; 3]) {
+fn disguised_affine_pair(rng: &mut MacroRng) -> ([u64; 2], [u64; 2]) {
     let a0 = rng.next_u64();
     let a1 = rng.next_odd_u64();
-    let a2 = (rng.next_u64() & !1u64) | 2u64;
     let d = rng.next_odd_u64();
-    let d2 = d.wrapping_mul(d);
-    let b0 = a0
-        .wrapping_add(a1.wrapping_mul(d))
-        .wrapping_add(a2.wrapping_mul(d2));
-    let b1 = a1.wrapping_add(2u64.wrapping_mul(a2).wrapping_mul(d));
-    let b2 = a2;
-    ([a0, a1, a2], [b0, b1, b2])
+    let b0 = a0.wrapping_add(a1.wrapping_mul(d));
+    ([a0, a1], [b0, a1])
 }
 
 fn emit_bijection_predicate(
@@ -150,7 +144,12 @@ fn emit_bijection_predicate(
             }
         }
         _ => {
-            let ([a0, a1, a2], [b0, b1, b2]) = disguised_quad_pair(rng);
+            let ([a0, a1], [b0, b1]) = disguised_affine_pair(rng);
+            let m3 = rng.next_odd_u64();
+            let k3 = rng.next_u64();
+            let rot1 = rng.next_range(7, 29);
+            let rot2 = rng.next_range(11, 37);
+            let sh3 = rng.next_range(15, 31);
             quote! {
                 {
                     static __KW_S0: [u8; 256] = [#(#s0_toks),*];
@@ -163,33 +162,36 @@ fn emit_bijection_predicate(
                         (__v & !(0xFFu64 << __sh)) | (__b << __sh)
                     }
                     #[inline(always)]
-                    fn __kw_spn(__p0: &[u8; 256], __p1: &[u8; 256], __u: u64) -> u64 {
+                    fn __kw_spn3(__p0: &[u8; 256], __p1: &[u8; 256], __u: u64) -> u64 {
                         let mut __v = ::core::hint::black_box(__u)
                             .wrapping_mul(#m1 as u64)
                             .wrapping_add(#k1 as u64);
                         __v = __kw_sb(__p0, __p1, __v, 2);
                         __v = __kw_sb(__p0, __p1, __v, 6);
                         __v ^= __v >> #sh1;
+                        __v = __v.rotate_left(#rot1);
                         __v = ::core::hint::black_box(__v)
                             .wrapping_mul(#m2 as u64)
                             .wrapping_add(#k2 as u64);
                         __v = __kw_sb(__p0, __p1, __v, 0);
                         __v = __kw_sb(__p0, __p1, __v, 4);
                         __v ^= __v >> #sh2;
+                        __v = __v.rotate_left(#rot2);
+                        __v = ::core::hint::black_box(__v)
+                            .wrapping_mul(#m3 as u64)
+                            .wrapping_add(#k3 as u64);
+                        __v = __kw_sb(__p0, __p1, __v, 1);
+                        __v = __kw_sb(__p0, __p1, __v, 5);
+                        __v ^= __v >> #sh3;
                         ::core::hint::black_box(__v)
                     }
                     let __p0 = ::core::hint::black_box(&__KW_S0);
                     let __p1 = ::core::hint::black_box(&__KW_S1);
                     let __x: u64 = ::core::hint::black_box(#var_expr);
-                    let __x2: u64 = __x.wrapping_mul(__x);
-                    let __qa = (#a0 as u64)
-                        .wrapping_add((#a1 as u64).wrapping_mul(__x))
-                        .wrapping_add((#a2 as u64).wrapping_mul(__x2));
-                    let __qb = (#b0 as u64)
-                        .wrapping_add((#b1 as u64).wrapping_mul(__x))
-                        .wrapping_add((#b2 as u64).wrapping_mul(__x2));
-                    let __ha = __kw_spn(__p0, __p1, __qa);
-                    let __hb = __kw_spn(__p0, __p1, __qb);
+                    let __pa = (#a0 as u64).wrapping_add((#a1 as u64).wrapping_mul(__x));
+                    let __pb = (#b0 as u64).wrapping_add((#b1 as u64).wrapping_mul(__x));
+                    let __ha = __kw_spn3(__p0, __p1, __pa);
+                    let __hb = __kw_spn3(__p0, __p1, __pb);
                     ::core::hint::black_box(__ha #cmp __hb)
                 }
             }
@@ -220,7 +222,7 @@ mod tests {
             seen[v] = true;
         }
         for _ in 0..8 {
-            let (a, b) = disguised_quad_pair(&mut rng);
+            let (a, b) = disguised_affine_pair(&mut rng);
             assert_ne!(a[0], b[0]);
             for x in [
                 0u64,
@@ -233,13 +235,9 @@ mod tests {
                 0x8000_0000_0000_0000,
                 0xDEAD_BEEF_CAFE_BABE,
             ] {
-                let qa = a[0]
-                    .wrapping_add(a[1].wrapping_mul(x))
-                    .wrapping_add(a[2].wrapping_mul(x).wrapping_mul(x));
-                let qb = b[0]
-                    .wrapping_add(b[1].wrapping_mul(x))
-                    .wrapping_add(b[2].wrapping_mul(x).wrapping_mul(x));
-                assert_ne!(qa, qb);
+                let pa = a[0].wrapping_add(a[1].wrapping_mul(x));
+                let pb = b[0].wrapping_add(b[1].wrapping_mul(x));
+                assert_ne!(pa, pb);
             }
         }
     }

@@ -209,7 +209,100 @@ fn emit_mem_bounce_tokens(
     }
 }
 
+fn parse_blindable_lit(expr: &Expr, ty: IntTy) -> Option<u128> {
+    let bits = ty.bit_width()?;
+    if bits < 16 {
+        return None;
+    }
+    let li = match expr {
+        Expr::Lit(el) => match &el.lit {
+            Lit::Int(li) => li,
+            _ => return None,
+        },
+        Expr::Paren(p) => return parse_blindable_lit(&p.expr, ty),
+        Expr::Group(g) => return parse_blindable_lit(&g.expr, ty),
+        _ => return None,
+    };
+    if !li.suffix().is_empty() && IntTy::from_name(li.suffix()) != Some(ty) {
+        return None;
+    }
+    let val = li.base10_parse::<u128>().ok()?;
+    if val < 0x100 {
+        return None;
+    }
+    let max_val = match ty {
+        IntTy::U16 => u16::MAX as u128,
+        IntTy::U32 => u32::MAX as u128,
+        IntTy::U64 => u64::MAX as u128,
+        IntTy::U128 => u128::MAX,
+        IntTy::I16 => i16::MAX as u128,
+        IntTy::I32 => i32::MAX as u128,
+        IntTy::I64 => i64::MAX as u128,
+        IntTy::I128 => i128::MAX as u128,
+        _ => return None,
+    };
+    if val > max_val {
+        return None;
+    }
+    Some(val)
+}
+
+fn build_blinded_int_lit(ty: IntTy, val: u128, rng: &mut MacroRng) -> Expr {
+    let bits = ty.bit_width().expect("fixed-width int type");
+    let mask = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    let mask_a = ((((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128)) | 1) & mask;
+    let mask_b = ((((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128)) | 1) & mask;
+    let mut mul_m = ((((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128)) | 1) & mask;
+    if mul_m == 1 || mul_m == mask {
+        mul_m = 3;
+    }
+    let inv_m = mod_inv_u128(mul_m) & mask;
+    let enc = ((val ^ mask_a).wrapping_mul(mul_m).wrapping_add(mask_b)) & mask;
+
+    let ty_ident = ty.ident();
+    let enc_lit = ty.lit_tokens(enc);
+    let mask_b_lit = ty.lit_tokens(mask_b);
+    let inv_m_lit = ty.lit_tokens(inv_m);
+    let mask_a_lit = ty.lit_tokens(mask_a);
+    let wrapped = quote! {
+        {
+            let __kw_ce: #ty_ident = ::core::hint::black_box(#enc_lit);
+            let __kw_cb: #ty_ident = ::core::hint::black_box(#mask_b_lit);
+            let __kw_ci: #ty_ident = ::core::hint::black_box(#inv_m_lit);
+            let __kw_ca: #ty_ident = ::core::hint::black_box(#mask_a_lit);
+            ::core::hint::black_box(__kw_ce.wrapping_sub(__kw_cb).wrapping_mul(__kw_ci) ^ __kw_ca)
+        }
+    };
+    syn::parse2(wrapped).expect("valid blinded literal expression")
+}
+
+fn strip_parens(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn blind_operand_if_lit(expr: &Expr, ty: IntTy, rng: &mut MacroRng) -> Expr {
+    if let Some(val) = parse_blindable_lit(expr, ty) {
+        build_blinded_int_lit(ty, val, rng)
+    } else {
+        strip_parens(expr).clone()
+    }
+}
+
 fn build_mba_expr(op: MbaOp, ty: IntTy, lhs: &Expr, rhs: &Expr, rng: &mut MacroRng) -> Expr {
+    let lhs_eff = blind_operand_if_lit(lhs, ty, rng);
+    let rhs_eff = blind_operand_if_lit(rhs, ty, rng);
+    let lhs = &lhs_eff;
+    let rhs = &rhs_eff;
     let ty_ident = ty.ident();
     let k_raw = ((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128);
     let k2_raw = ((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128);
@@ -671,6 +764,13 @@ fn infer_expr_int_ty(expr: &Expr, env: &TypeEnv) -> Option<IntTy> {
                 _ => None,
             }
         }
+        Expr::Block(eb) => {
+            if let Some(Stmt::Expr(tail, None)) = eb.block.stmts.last() {
+                infer_expr_int_ty(tail, env)
+            } else {
+                None
+            }
+        }
         Expr::Macro(em) => {
             let name = em
                 .mac
@@ -700,11 +800,30 @@ fn match_operand_pair(lhs: &Expr, rhs: &Expr, env: &TypeEnv) -> Option<IntTy> {
     }
 }
 
-fn rewrite_expr(expr: &mut Expr, env: &mut TypeEnv, rng: &mut MacroRng) {
+fn rewrite_expr(expr: &mut Expr, env: &mut TypeEnv, rng: &mut MacroRng, emit_mba: bool) {
     match expr {
         Expr::Binary(b) => {
-            rewrite_expr(&mut b.left, env, rng);
-            rewrite_expr(&mut b.right, env, rng);
+            let pair_ty = match_operand_pair(&b.left, &b.right, env);
+            rewrite_expr(&mut b.left, env, rng, emit_mba);
+            rewrite_expr(&mut b.right, env, rng, emit_mba);
+            if !emit_mba {
+                if let Some(ty) = pair_ty {
+                    if !matches!(
+                        b.op,
+                        BinOp::Shl(_) | BinOp::Shr(_) | BinOp::ShlAssign(_) | BinOp::ShrAssign(_)
+                    ) {
+                        if let Some(val) = parse_blindable_lit(&b.left, ty) {
+                            *b.left = build_blinded_int_lit(ty, val, rng);
+                        }
+                        if let Some(val) = parse_blindable_lit(&b.right, ty) {
+                            *b.right = build_blinded_int_lit(ty, val, rng);
+                        }
+                    } else if let Some(val) = parse_blindable_lit(&b.left, ty) {
+                        *b.left = build_blinded_int_lit(ty, val, rng);
+                    }
+                }
+                return;
+            }
             let mba_op = match b.op {
                 BinOp::Add(_) => Some(MbaOp::Add),
                 BinOp::Sub(_) => Some(MbaOp::Sub),
@@ -721,7 +840,9 @@ fn rewrite_expr(expr: &mut Expr, env: &mut TypeEnv, rng: &mut MacroRng) {
                             && ep.path.leading_colon.is_none()
                             && ep.path.segments.len() == 1
                         {
-                            if let Some(ty) = match_operand_pair(&b.left, &b.right, env) {
+                            if let Some(ty) =
+                                pair_ty.or_else(|| match_operand_pair(&b.left, &b.right, env))
+                            {
                                 let op = match b.op {
                                     BinOp::AddAssign(_) => MbaOp::Add,
                                     BinOp::SubAssign(_) => MbaOp::Sub,
@@ -741,15 +862,34 @@ fn rewrite_expr(expr: &mut Expr, env: &mut TypeEnv, rng: &mut MacroRng) {
                 _ => None,
             };
             if let Some(op) = mba_op {
-                if let Some(ty) = match_operand_pair(&b.left, &b.right, env) {
+                if let Some(ty) = pair_ty.or_else(|| match_operand_pair(&b.left, &b.right, env)) {
                     *expr = build_mba_expr(op, ty, &b.left, &b.right, rng);
+                }
+            } else if let Some(ty) = pair_ty {
+                if !matches!(
+                    b.op,
+                    BinOp::Shl(_) | BinOp::Shr(_) | BinOp::ShlAssign(_) | BinOp::ShrAssign(_)
+                ) {
+                    if let Some(val) = parse_blindable_lit(&b.left, ty) {
+                        *b.left = build_blinded_int_lit(ty, val, rng);
+                    }
+                    if let Some(val) = parse_blindable_lit(&b.right, ty) {
+                        *b.right = build_blinded_int_lit(ty, val, rng);
+                    }
+                } else if let Some(val) = parse_blindable_lit(&b.left, ty) {
+                    *b.left = build_blinded_int_lit(ty, val, rng);
                 }
             }
         }
         Expr::MethodCall(mc) => {
-            rewrite_expr(&mut mc.receiver, env, rng);
+            let pair_ty = if mc.args.len() == 1 {
+                match_operand_pair(&mc.receiver, &mc.args[0], env)
+            } else {
+                None
+            };
+            rewrite_expr(&mut mc.receiver, env, rng, emit_mba);
             for arg in &mut mc.args {
-                rewrite_expr(arg, env, rng);
+                rewrite_expr(arg, env, rng, emit_mba);
             }
             if mc.args.len() == 1 {
                 let m = mc.method.to_string();
@@ -759,130 +899,166 @@ fn rewrite_expr(expr: &mut Expr, env: &mut TypeEnv, rng: &mut MacroRng) {
                     "wrapping_mul" => Some(MbaOp::Mul),
                     _ => None,
                 };
-                if let Some(op) = op {
-                    if let Some(ty) = match_operand_pair(&mc.receiver, &mc.args[0], env) {
-                        *expr = build_mba_expr(op, ty, &mc.receiver, &mc.args[0], rng);
+                if let Some(ty) =
+                    pair_ty.or_else(|| match_operand_pair(&mc.receiver, &mc.args[0], env))
+                {
+                    if emit_mba {
+                        if let Some(op) = op {
+                            *expr = build_mba_expr(op, ty, &mc.receiver, &mc.args[0], rng);
+                        } else if matches!(
+                            m.as_str(),
+                            "saturating_add"
+                                | "saturating_sub"
+                                | "saturating_mul"
+                                | "wrapping_div"
+                                | "wrapping_rem"
+                        ) {
+                            if let Some(val) = parse_blindable_lit(&mc.args[0], ty) {
+                                mc.args[0] = build_blinded_int_lit(ty, val, rng);
+                            }
+                        }
+                    } else if op.is_some()
+                        || matches!(
+                            m.as_str(),
+                            "saturating_add"
+                                | "saturating_sub"
+                                | "saturating_mul"
+                                | "wrapping_div"
+                                | "wrapping_rem"
+                        )
+                    {
+                        if let Some(val) = parse_blindable_lit(&mc.args[0], ty) {
+                            mc.args[0] = build_blinded_int_lit(ty, val, rng);
+                        }
                     }
                 }
             }
         }
         Expr::Block(eb) => {
-            rewrite_block_inner(&mut eb.block, env, rng);
+            rewrite_block_inner(&mut eb.block, env, rng, emit_mba);
         }
         Expr::Unsafe(eu) => {
-            rewrite_block_inner(&mut eu.block, env, rng);
+            rewrite_block_inner(&mut eu.block, env, rng, emit_mba);
         }
         Expr::If(ei) => {
-            rewrite_expr(&mut ei.cond, env, rng);
+            rewrite_expr(&mut ei.cond, env, rng, emit_mba);
             env.push();
             if let Expr::Let(el) = &*ei.cond {
                 env.bind_pat_unknown(&el.pat);
             }
-            rewrite_block_inner(&mut ei.then_branch, env, rng);
+            rewrite_block_inner(&mut ei.then_branch, env, rng, emit_mba);
             env.pop();
             if let Some((_, eb)) = &mut ei.else_branch {
-                rewrite_expr(eb, env, rng);
+                rewrite_expr(eb, env, rng, emit_mba);
             }
         }
         Expr::While(ew) => {
-            rewrite_expr(&mut ew.cond, env, rng);
+            rewrite_expr(&mut ew.cond, env, rng, emit_mba);
             env.push();
             if let Expr::Let(el) = &*ew.cond {
                 env.bind_pat_unknown(&el.pat);
             }
-            rewrite_block_inner(&mut ew.body, env, rng);
+            rewrite_block_inner(&mut ew.body, env, rng, emit_mba);
             env.pop();
         }
         Expr::Loop(el) => {
-            rewrite_block_inner(&mut el.body, env, rng);
+            rewrite_block_inner(&mut el.body, env, rng, emit_mba);
         }
         Expr::ForLoop(ef) => {
-            rewrite_expr(&mut ef.expr, env, rng);
+            rewrite_expr(&mut ef.expr, env, rng, emit_mba);
             env.push();
             env.bind_pat_unknown(&ef.pat);
-            rewrite_block_inner(&mut ef.body, env, rng);
+            rewrite_block_inner(&mut ef.body, env, rng, emit_mba);
             env.pop();
         }
         Expr::Match(em) => {
-            rewrite_expr(&mut em.expr, env, rng);
+            rewrite_expr(&mut em.expr, env, rng, emit_mba);
             for arm in &mut em.arms {
                 env.push();
                 env.bind_pat_unknown(&arm.pat);
                 if let Some((_, g)) = &mut arm.guard {
-                    rewrite_expr(g, env, rng);
+                    rewrite_expr(g, env, rng, emit_mba);
                 }
-                rewrite_expr(&mut arm.body, env, rng);
+                rewrite_expr(&mut arm.body, env, rng, emit_mba);
                 env.pop();
             }
         }
         Expr::Assign(ea) => {
-            rewrite_expr(&mut ea.left, env, rng);
-            rewrite_expr(&mut ea.right, env, rng);
+            rewrite_expr(&mut ea.left, env, rng, emit_mba);
+            rewrite_expr(&mut ea.right, env, rng, emit_mba);
         }
         Expr::Call(ec) => {
-            rewrite_expr(&mut ec.func, env, rng);
+            rewrite_expr(&mut ec.func, env, rng, emit_mba);
             for arg in &mut ec.args {
-                rewrite_expr(arg, env, rng);
+                rewrite_expr(arg, env, rng, emit_mba);
             }
         }
-        Expr::Cast(ec) => rewrite_expr(&mut ec.expr, env, rng),
-        Expr::Paren(ep) => rewrite_expr(&mut ep.expr, env, rng),
-        Expr::Group(eg) => rewrite_expr(&mut eg.expr, env, rng),
-        Expr::Unary(eu) => rewrite_expr(&mut eu.expr, env, rng),
-        Expr::Try(et) => rewrite_expr(&mut et.expr, env, rng),
-        Expr::Reference(er) => rewrite_expr(&mut er.expr, env, rng),
-        Expr::Field(ef) => rewrite_expr(&mut ef.base, env, rng),
+        Expr::Cast(ec) => rewrite_expr(&mut ec.expr, env, rng, emit_mba),
+        Expr::Paren(ep) => rewrite_expr(&mut ep.expr, env, rng, emit_mba),
+        Expr::Group(eg) => rewrite_expr(&mut eg.expr, env, rng, emit_mba),
+        Expr::Unary(eu) => rewrite_expr(&mut eu.expr, env, rng, emit_mba),
+        Expr::Try(et) => rewrite_expr(&mut et.expr, env, rng, emit_mba),
+        Expr::Reference(er) => rewrite_expr(&mut er.expr, env, rng, emit_mba),
+        Expr::Field(ef) => rewrite_expr(&mut ef.base, env, rng, emit_mba),
         Expr::Index(ei) => {
-            rewrite_expr(&mut ei.expr, env, rng);
-            rewrite_expr(&mut ei.index, env, rng);
+            rewrite_expr(&mut ei.expr, env, rng, emit_mba);
+            rewrite_expr(&mut ei.index, env, rng, emit_mba);
         }
         Expr::Array(ea) => {
             for e in &mut ea.elems {
-                rewrite_expr(e, env, rng);
+                rewrite_expr(e, env, rng, emit_mba);
             }
         }
         Expr::Tuple(et) => {
             for e in &mut et.elems {
-                rewrite_expr(e, env, rng);
+                rewrite_expr(e, env, rng, emit_mba);
             }
         }
         Expr::Repeat(er) => {
-            rewrite_expr(&mut er.expr, env, rng);
+            rewrite_expr(&mut er.expr, env, rng, emit_mba);
         }
         Expr::Return(er) => {
             if let Some(e) = &mut er.expr {
-                rewrite_expr(e, env, rng);
+                rewrite_expr(e, env, rng, emit_mba);
             }
         }
         Expr::Break(eb) => {
             if let Some(e) = &mut eb.expr {
-                rewrite_expr(e, env, rng);
+                rewrite_expr(e, env, rng, emit_mba);
             }
         }
         Expr::Struct(es) => {
             for f in &mut es.fields {
-                rewrite_expr(&mut f.expr, env, rng);
+                rewrite_expr(&mut f.expr, env, rng, emit_mba);
             }
             if let Some(r) = &mut es.rest {
-                rewrite_expr(r, env, rng);
+                rewrite_expr(r, env, rng, emit_mba);
             }
         }
         Expr::Range(er) => {
             if let Some(s) = &mut er.start {
-                rewrite_expr(s, env, rng);
+                rewrite_expr(s, env, rng, emit_mba);
             }
             if let Some(e) = &mut er.end {
-                rewrite_expr(e, env, rng);
+                rewrite_expr(e, env, rng, emit_mba);
             }
         }
-        Expr::Let(el) => rewrite_expr(&mut el.expr, env, rng),
+        Expr::Let(el) => rewrite_expr(&mut el.expr, env, rng, emit_mba),
+        Expr::Lit(el) => {
+            if let Lit::Int(li) = &el.lit {
+                if let Some(ty) = IntTy::from_name(li.suffix()) {
+                    if let Some(val) = parse_blindable_lit(expr, ty) {
+                        *expr = build_blinded_int_lit(ty, val, rng);
+                    }
+                }
+            }
+        }
         Expr::Closure(_)
         | Expr::Const(_)
         | Expr::Async(_)
         | Expr::Await(_)
         | Expr::Continue(_)
         | Expr::Infer(_)
-        | Expr::Lit(_)
         | Expr::Macro(_)
         | Expr::Path(_)
         | Expr::TryBlock(_)
@@ -892,17 +1068,29 @@ fn rewrite_expr(expr: &mut Expr, env: &mut TypeEnv, rng: &mut MacroRng) {
     }
 }
 
-fn rewrite_block_inner(block: &mut Block, env: &mut TypeEnv, rng: &mut MacroRng) {
+fn rewrite_block_inner(block: &mut Block, env: &mut TypeEnv, rng: &mut MacroRng, emit_mba: bool) {
     env.push();
     for stmt in &mut block.stmts {
         match stmt {
             Stmt::Local(local) => {
+                let annot_ty = match &local.pat {
+                    Pat::Type(pt) => IntTy::from_type(&pt.ty),
+                    _ => None,
+                };
                 let mut inferred: Option<IntTy> = None;
                 if let Some(init) = &mut local.init {
-                    inferred = infer_expr_int_ty(&init.expr, env);
-                    rewrite_expr(&mut init.expr, env, rng);
+                    inferred = infer_expr_int_ty(&init.expr, env).or(annot_ty);
+                    if let Some(ty) = annot_ty {
+                        if let Some(val) = parse_blindable_lit(&init.expr, ty) {
+                            *init.expr = build_blinded_int_lit(ty, val, rng);
+                        } else {
+                            rewrite_expr(&mut init.expr, env, rng, emit_mba);
+                        }
+                    } else {
+                        rewrite_expr(&mut init.expr, env, rng, emit_mba);
+                    }
                     if let Some((_, div)) = &mut init.diverge {
-                        rewrite_expr(div, env, rng);
+                        rewrite_expr(div, env, rng, emit_mba);
                     }
                 }
                 match &local.pat {
@@ -928,7 +1116,7 @@ fn rewrite_block_inner(block: &mut Block, env: &mut TypeEnv, rng: &mut MacroRng)
                     _ => env.bind_pat_unknown(&local.pat),
                 }
             }
-            Stmt::Expr(e, _) => rewrite_expr(e, env, rng),
+            Stmt::Expr(e, _) => rewrite_expr(e, env, rng, emit_mba),
             Stmt::Item(_) | Stmt::Macro(_) => {}
         }
     }
@@ -946,7 +1134,21 @@ pub fn rewrite_block_mba(sig: &Signature, block: &mut Block, rng: &mut MacroRng)
             }
         }
     }
-    rewrite_block_inner(block, &mut env, rng);
+    rewrite_block_inner(block, &mut env, rng, true);
+}
+
+pub fn rewrite_block_literals_only(sig: &Signature, block: &mut Block, rng: &mut MacroRng) {
+    let mut env = TypeEnv::new();
+    for arg in &sig.inputs {
+        if let FnArg::Typed(pt) = arg {
+            if let Pat::Ident(pi) = &*pt.pat {
+                if pi.by_ref.is_none() && pi.subpat.is_none() {
+                    env.bind(pi.ident.to_string(), IntTy::from_type(&pt.ty));
+                }
+            }
+        }
+    }
+    rewrite_block_inner(block, &mut env, rng, false);
 }
 
 #[cfg(test)]

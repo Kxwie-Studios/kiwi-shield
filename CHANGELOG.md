@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.0
+
+### Changed
+- **3-round rotated S-box SPN opaque predicates and XorShift-wrapped CFF state cipher (`kiwi-obf-macro`)**: Replaced the bare quadratic prelude in `predicates.rs` variant 2 with a 3-round bijective rotated 2-share S-box SPN (`__kw_spn3`), wrapped `cff.rs` quadratic state polynomials with invertible `x ^ (x >> 33)` and `p ^ (p >> 35)` layers (with exact 5-step Hensel lifting for `4 | p2`), and stripped redundant parentheses in `mba.rs` (`strip_parens`) for zero `unused_parens` warnings under `#![forbid(unsafe_code)]`. Dropped degree-2 polynomial (`QUAD_POLY`) and SiMBA collapses across `#[kiwi_obf]`, `#[kiwi_obf(heavy)]`, and `kw_rust_secret_check` to `0/1,028`.
+- **32-bit Euclidean stride in polymorphic string decryption (`src/obf.rs`)**: Switched `perm_step` / `gcd_u32` from 64-bit `usize` to `u32` arithmetic so LLVM emits native 32-bit division without dead 64-bit fast-path branches, bringing Z3 opaque branch cracks to `0/112` (44 SMT timeouts) across all obfuscated exports alongside 4/4 live 1-byte PE tamper detection and `kiwi-vm` v2.3.0.
+
 ## v2.2.0
 
 ### Changed
