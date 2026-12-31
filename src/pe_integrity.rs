@@ -44,8 +44,76 @@ pub struct PeDiskSectionHashes {
 
 pub const TRAILER_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_MAGIC;
 pub const TRAILER_V2_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_V2_MAGIC;
+pub const TRAILER_V3_MAGIC: &[u8; 8] = &crate::shield_gen::SHIELD_TRAILER_V3_MAGIC;
 pub const TRAILER_WIRE_LEN: usize = 8 + 32 + 4 + 32 + 4 + 4 + 64;
 pub const TRAILER_V2_WIRE_LEN: usize = 8 + 32 + 4 + 32 + 4 + 32 + 4 + 64;
+pub const TRAILER_V3_WIRE_LEN: usize = 8 + 32 + 32 + 4 + 4 + 4 + 64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SignedIntegrityCommitment {
+    pub magic: [u8; 8],
+    pub commitment_salt: [u8; 32],
+    pub integrity_commitment: [u8; 32],
+    pub text_size: u32,
+    pub rdata_size: u32,
+    pub build_flags: u32,
+    pub ed25519_sig: [u8; 64],
+}
+
+impl SignedIntegrityCommitment {
+    pub fn canonical_payload(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(84);
+        msg.extend_from_slice(&self.magic);
+        msg.extend_from_slice(&self.commitment_salt);
+        msg.extend_from_slice(&self.integrity_commitment);
+        msg.extend_from_slice(&self.text_size.to_le_bytes());
+        msg.extend_from_slice(&self.rdata_size.to_le_bytes());
+        msg.extend_from_slice(&self.build_flags.to_le_bytes());
+        msg
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_integrity_commitment(
+    commitment_salt: &[u8; 32],
+    text_size: u32,
+    text_blake3: &[u8; 32],
+    rdata_size: u32,
+    rdata_blake3: &[u8; 32],
+    structural_blake3: &[u8; 32],
+    build_flags: u32,
+    secret_share: &[u8; 32],
+) -> [u8; 32] {
+    let dom1 = crate::obf_stack_str!("kiwi-shield-commit-v3-k1");
+    let mut hk = blake3::Hasher::new_keyed(secret_share);
+    hk.update(dom1.as_bytes());
+    hk.update(commitment_salt);
+    let commit_key = zeroize::Zeroizing::new(*hk.finalize().as_bytes());
+
+    let dom2 = crate::obf_stack_str!("kiwi-shield-commit-v3-mac");
+    let mut h = blake3::Hasher::new_keyed(&commit_key);
+    h.update(dom2.as_bytes());
+    h.update(&text_size.to_le_bytes());
+    h.update(text_blake3);
+    h.update(&rdata_size.to_le_bytes());
+    h.update(rdata_blake3);
+    h.update(structural_blake3);
+    h.update(&build_flags.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+static REGISTERED_SNAPSHOT: std::sync::OnceLock<PeIntegritySnapshot> = std::sync::OnceLock::new();
+
+pub fn register_shield_integrity_snapshot() -> Result<PeIntegritySnapshot, IntegrityError> {
+    crate::anti_re::register_critical_fn_baselines();
+    let snap = capture_live_pe_integrity()?;
+    let _ = REGISTERED_SNAPSHOT.set(snap.clone());
+    Ok(snap)
+}
+
+pub fn registered_shield_integrity_snapshot() -> Option<&'static PeIntegritySnapshot> {
+    REGISTERED_SNAPSHOT.get()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SignedIntegrityTrailer {
@@ -915,7 +983,7 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
     let trusted_sys = collect_trusted_sys_module_bases();
     let salt = crate::shield_gen::SHIELD_BUILD_SALT;
 
-    const SECURITY_DLL_HASHES: [u64; 6] = [
+    let security_dll_hashes: [u64; 6] = [
         crate::mod_hash!("kernel32.dll"),
         crate::mod_hash!("ntdll.dll"),
         crate::mod_hash!("advapi32.dll"),
@@ -964,7 +1032,7 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
                         core::slice::from_raw_parts(nptr, nlen),
                         salt,
                     );
-                    SECURITY_DLL_HASHES.contains(&mod_h)
+                    security_dll_hashes.contains(&mod_h)
                 } else {
                     false
                 };
@@ -1024,7 +1092,7 @@ unsafe fn verify_iat_integrity(base: *const u8, nt: *const u8, size_of_image: us
                         core::slice::from_raw_parts(nptr, nlen),
                         salt,
                     );
-                    SECURITY_DLL_HASHES.contains(&mod_h)
+                    security_dll_hashes.contains(&mod_h)
                 } else {
                     false
                 };
@@ -1813,6 +1881,155 @@ pub fn read_embedded_trailer_v2() -> Option<SignedIntegrityTrailerV2> {
         .ok()?;
     f.read_exact(&mut eof_buf).ok()?;
     decode_trailer_v2_slice(&eof_buf, &magic)
+}
+
+fn decode_trailer_v3_slice(
+    tail: &[u8],
+    expected_magic: &[u8; 8],
+) -> Option<SignedIntegrityCommitment> {
+    if tail.len() < TRAILER_V3_WIRE_LEN || &tail[0..8] != expected_magic {
+        return None;
+    }
+    let mut commitment_salt = [0u8; 32];
+    commitment_salt.copy_from_slice(&tail[8..40]);
+    let mut integrity_commitment = [0u8; 32];
+    integrity_commitment.copy_from_slice(&tail[40..72]);
+    let text_size = u32::from_le_bytes(tail[72..76].try_into().ok()?);
+    let rdata_size = u32::from_le_bytes(tail[76..80].try_into().ok()?);
+    let build_flags = u32::from_le_bytes(tail[80..84].try_into().ok()?);
+    let mut ed25519_sig = [0u8; 64];
+    ed25519_sig.copy_from_slice(&tail[84..148]);
+
+    Some(SignedIntegrityCommitment {
+        magic: *expected_magic,
+        commitment_salt,
+        integrity_commitment,
+        text_size,
+        rdata_size,
+        build_flags,
+        ed25519_sig,
+    })
+}
+
+pub fn parse_embedded_trailer_v3(data: &[u8]) -> Option<(SignedIntegrityCommitment, usize)> {
+    if data.len() < TRAILER_V3_WIRE_LEN {
+        return None;
+    }
+    let magic = crate::obf_bytes!(crate::shield_gen::SHIELD_TRAILER_V3_MAGIC);
+    let try_decode_at = |start: usize| -> Option<SignedIntegrityCommitment> {
+        if start + TRAILER_V3_WIRE_LEN > data.len() {
+            return None;
+        }
+        decode_trailer_v3_slice(&data[start..start + TRAILER_V3_WIRE_LEN], &magic)
+    };
+
+    if data.len() >= 0x100 && data[0] == b'M' && data[1] == b'Z' {
+        if let Ok(lf_bytes) = data[0x3C..0x40].try_into() {
+            let e_lfanew = u32::from_le_bytes(lf_bytes) as usize;
+            if e_lfanew.saturating_add(24 + 120) <= data.len()
+                && &data[e_lfanew..e_lfanew + 4] == b"PE\0\0"
+            {
+                let opt_off = e_lfanew + 24;
+                let opt_magic =
+                    u16::from_le_bytes(data[opt_off..opt_off + 2].try_into().unwrap_or([0; 2]));
+                let dd_off = opt_off + if opt_magic == 0x20B { 112 } else { 96 };
+                let num_dd = if dd_off >= 4 && dd_off <= data.len() {
+                    u32::from_le_bytes(data[dd_off - 4..dd_off].try_into().unwrap_or([0; 4]))
+                        as usize
+                } else {
+                    0
+                };
+                if num_dd > 4 && dd_off + 5 * 8 <= data.len() {
+                    let sec_file_off = u32::from_le_bytes(
+                        data[dd_off + 32..dd_off + 36].try_into().unwrap_or([0; 4]),
+                    ) as usize;
+                    let sec_size = u32::from_le_bytes(
+                        data[dd_off + 36..dd_off + 40].try_into().unwrap_or([0; 4]),
+                    ) as usize;
+                    if sec_file_off >= TRAILER_V3_WIRE_LEN
+                        && sec_size > 0
+                        && sec_file_off <= data.len()
+                    {
+                        for pad in 0..=8usize {
+                            if sec_file_off >= TRAILER_V3_WIRE_LEN + pad {
+                                let cand = sec_file_off - pad - TRAILER_V3_WIRE_LEN;
+                                if let Some(tr) = try_decode_at(cand) {
+                                    return Some((tr, cand));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let eof_start = data.len() - TRAILER_V3_WIRE_LEN;
+    try_decode_at(eof_start).map(|tr| (tr, eof_start))
+}
+
+pub fn read_embedded_trailer_v3() -> Option<SignedIntegrityCommitment> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let exe = crate::api_resolver::own_module_path()?;
+    let mut f = std::fs::File::open(exe).ok()?;
+    let file_len = f.metadata().ok()?.len() as usize;
+    if file_len < TRAILER_V3_WIRE_LEN {
+        return None;
+    }
+
+    let magic = crate::obf_bytes!(crate::shield_gen::SHIELD_TRAILER_V3_MAGIC);
+    let hdr_len = file_len.min(4096);
+    let mut hdr = vec![0u8; hdr_len];
+    f.read_exact(&mut hdr).ok()?;
+
+    if hdr.len() >= 0x100 && hdr[0] == b'M' && hdr[1] == b'Z' {
+        let e_lfanew = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
+        if e_lfanew.saturating_add(24 + 120) <= hdr.len()
+            && &hdr[e_lfanew..e_lfanew + 4] == b"PE\0\0"
+        {
+            let opt_off = e_lfanew + 24;
+            let opt_magic = u16::from_le_bytes(hdr[opt_off..opt_off + 2].try_into().ok()?);
+            let dd_off = opt_off + if opt_magic == 0x20B { 112 } else { 96 };
+            let num_dd = if dd_off >= 4 && dd_off <= hdr.len() {
+                u32::from_le_bytes(hdr[dd_off - 4..dd_off].try_into().unwrap_or([0; 4])) as usize
+            } else {
+                0
+            };
+            if num_dd > 4 && dd_off + 5 * 8 <= hdr.len() {
+                let sec_file_off =
+                    u32::from_le_bytes(hdr[dd_off + 32..dd_off + 36].try_into().ok()?) as usize;
+                let sec_size =
+                    u32::from_le_bytes(hdr[dd_off + 36..dd_off + 40].try_into().ok()?) as usize;
+                if sec_file_off >= TRAILER_V3_WIRE_LEN && sec_size > 0 && sec_file_off <= file_len {
+                    let win_start = sec_file_off.saturating_sub(TRAILER_V3_WIRE_LEN + 8);
+                    let win_len = sec_file_off - win_start;
+                    let mut win = vec![0u8; win_len];
+                    if f.seek(SeekFrom::Start(win_start as u64)).is_ok()
+                        && f.read_exact(&mut win).is_ok()
+                    {
+                        for pad in 0..=8usize {
+                            if win_len >= TRAILER_V3_WIRE_LEN + pad {
+                                let rel = win_len - pad - TRAILER_V3_WIRE_LEN;
+                                if let Some(tr) = decode_trailer_v3_slice(
+                                    &win[rel..rel + TRAILER_V3_WIRE_LEN],
+                                    &magic,
+                                ) {
+                                    return Some(tr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut eof_buf = [0u8; TRAILER_V3_WIRE_LEN];
+    f.seek(SeekFrom::Start((file_len - TRAILER_V3_WIRE_LEN) as u64))
+        .ok()?;
+    f.read_exact(&mut eof_buf).ok()?;
+    decode_trailer_v3_slice(&eof_buf, &magic)
 }
 
 #[cfg(all(test, windows))]

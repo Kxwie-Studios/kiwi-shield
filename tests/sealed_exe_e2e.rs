@@ -1,7 +1,9 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use ed25519_dalek::SigningKey;
-use kiwi_shield::pe_sealer::{seal_pe_bytes, verify_sealed_pe_bytes};
+use kiwi_shield::pe_sealer::{
+    seal_pe_bytes, seal_pe_bytes_v2, verify_sealed_pe_bytes, verify_sealed_pe_bytes_v2,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,10 +24,16 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn run_probe(exe: &PathBuf, pk_hex: &str) -> Value {
-    let out = Command::new(exe)
-        .args(["self-probe", "--pubkey", pk_hex])
-        .output()
-        .expect("spawn sealed exe");
+    run_probe_with_secret(exe, pk_hex, None)
+}
+
+fn run_probe_with_secret(exe: &PathBuf, pk_hex: &str, vault_secret_hex: Option<&str>) -> Value {
+    let mut cmd = Command::new(exe);
+    cmd.args(["self-probe", "--pubkey", pk_hex]);
+    if let Some(sec) = vault_secret_hex {
+        cmd.args(["--vault-secret", sec]);
+    }
+    let out = cmd.output().expect("spawn sealed exe");
     assert!(
         out.status.success(),
         "probe exited non-zero: stdout={} stderr={}",
@@ -127,6 +135,67 @@ fn sealed_executable_verifies_live_and_catches_rdata_vault_and_trailer_tampering
     let mut bad_text = sealed.clone();
     bad_text[text_raw_ptr.expect(".text raw ptr") + 64] ^= 0x01;
     assert!(verify_sealed_pe_bytes(&bad_text, &pk).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sealed_v2_executable_verifies_live_with_keyed_commitment_and_blocks_offline_tamper() {
+    let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_kiwi-shield-seal"));
+    let orig_bytes = std::fs::read(&bin_path).expect("read kiwi-shield-seal.exe");
+    let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let pk = sk.verifying_key().to_bytes();
+    let pk_hex = hex::encode(pk);
+    let secret_share = *blake3::hash(b"e2e-v2-vault-secret-share").as_bytes();
+    let secret_hex = hex::encode(secret_share);
+    let mut wrong_secret = secret_share;
+    wrong_secret[0] ^= 0xFF;
+    let wrong_secret_hex = hex::encode(wrong_secret);
+
+    let entries: [(&str, &[u8]); 2] = [
+        ("license_root", b"KW-V2-E2E-SECRET"),
+        ("endpoint", b"https://internal.v2.local"),
+    ];
+    let (sealed, rep) =
+        seal_pe_bytes_v2(&orig_bytes, &sk, &entries, &secret_share, 0).expect("seal_pe_bytes_v2");
+    verify_sealed_pe_bytes_v2(&sealed, &pk, &secret_share).expect("static v2 verify");
+    assert!(verify_sealed_pe_bytes_v2(&sealed, &pk, &wrong_secret).is_err());
+
+    let trailer_slice = &sealed[rep.trailer_offset..];
+    assert!(!trailer_slice
+        .windows(32)
+        .any(|w| w == rep.text_blake3 || w == rep.rdata_blake3));
+    assert!(!sealed
+        .windows(b"KW-V2-E2E-SECRET".len())
+        .any(|w| w == b"KW-V2-E2E-SECRET"));
+
+    let dir = temp_dir("sealed_v2");
+    let clean_exe = dir.join("clean_sealed_v2.exe");
+    std::fs::write(&clean_exe, &sealed).unwrap();
+
+    let clean_json = run_probe_with_secret(&clean_exe, &pk_hex, Some(&secret_hex));
+    assert_eq!(clean_json["trailer_verified"], Value::Bool(true));
+    assert_eq!(clean_json["vault_verified"], Value::Bool(true));
+    if !cfg!(debug_assertions) {
+        assert_eq!(clean_json["tamper_mask"], Value::from(0u64));
+    }
+
+    let wrong_sec_json = run_probe_with_secret(&clean_exe, &pk_hex, Some(&wrong_secret_hex));
+    assert_eq!(wrong_sec_json["trailer_verified"], Value::Bool(false));
+    assert_eq!(wrong_sec_json["vault_verified"], Value::Bool(false));
+
+    let mut bad_vault = sealed.clone();
+    bad_vault[rep.vault_raw_offset + 140] ^= 0x01;
+    assert!(verify_sealed_pe_bytes_v2(&bad_vault, &pk, &secret_share).is_err());
+
+    let needle = b"KIWI_SEAL_RDATA_PROBE_SENTINEL_V15!";
+    let rdata_off = sealed
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("locate rdata probe sentinel");
+    let mut bad_rdata = sealed.clone();
+    bad_rdata[rdata_off] ^= 0x01;
+    assert!(verify_sealed_pe_bytes_v2(&bad_rdata, &pk, &secret_share).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

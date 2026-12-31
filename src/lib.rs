@@ -18,6 +18,8 @@ pub mod tpm_dpop;
 pub mod watchdog;
 
 pub use kiwi_obf_macro::{kiwi_obf, obf_opaque_false, obf_opaque_true, obf_u32, obf_u64};
+pub use obf::ObfStr;
+pub use pe_integrity::{register_shield_integrity_snapshot, registered_shield_integrity_snapshot};
 
 #[doc(hidden)]
 pub mod shield_gen {
@@ -323,6 +325,7 @@ pub fn verify_action_lease(
 }
 
 pub const FLAG_VAULT_EMBEDDED: u32 = 1 << 3;
+pub const FLAG_VAULT_V2: u32 = 1 << 4;
 
 pub const FLAG_MONITOR_PROCESS: u64 = 1 << 30;
 pub const FLAG_MONITOR_WINDOW: u64 = 1 << 31;
@@ -579,6 +582,13 @@ impl ShieldRuntime {
     }
 
     pub fn initialize_with_config(config: ShieldConfig) -> Self {
+        Self::initialize_with_vault_secret(config, None)
+    }
+
+    pub fn initialize_with_vault_secret(
+        config: ShieldConfig,
+        vault_secret_share: Option<[u8; 32]>,
+    ) -> Self {
         let mitigations = mitigation::apply_process_mitigations();
         let hwid = hwid::collect_hwid();
         let live_pe = pe_integrity::capture_live_pe_integrity().ok();
@@ -599,11 +609,53 @@ impl ShieldRuntime {
         #[allow(unused_mut)]
         let mut initial_tamper_mask = 0u64;
 
+        let effective_vault_secret = Zeroizing::new(vault_secret_share.unwrap_or_else(|| {
+            *shield_gen::derive_vm_attest_key(
+                0x5641_554C_5432_5632,
+                b"kiwi-shield-vault-v2-default",
+            )
+        }));
+
         if let Some(ref pubkey) = config.release_signing_pubkey {
             if pubkey != &[0u8; 32] {
                 if let Ok(vk) = VerifyingKey::from_bytes(pubkey) {
                     if !vk.is_weak() {
-                        if let Some(t2) = pe_integrity::read_embedded_trailer_v2() {
+                        if let Some(t3) = pe_integrity::read_embedded_trailer_v3() {
+                            let msg = t3.canonical_payload();
+                            let sig = Signature::from_bytes(&t3.ed25519_sig);
+                            if vk.verify_strict(&msg, &sig).is_ok() {
+                                if let Some(ref lp) = live_pe {
+                                    let expected_commit =
+                                        pe_integrity::compute_integrity_commitment(
+                                            &t3.commitment_salt,
+                                            lp.text_size,
+                                            &lp.text_blake3,
+                                            lp.rdata_size,
+                                            &lp.rdata_blake3,
+                                            &lp.pe_structural_blake3,
+                                            t3.build_flags,
+                                            &effective_vault_secret,
+                                        );
+                                    let mut diff = 0u8;
+                                    for (&a, &b) in
+                                        expected_commit.iter().zip(t3.integrity_commitment.iter())
+                                    {
+                                        diff |= core::hint::black_box(a ^ b);
+                                    }
+                                    if lp.text_size == t3.text_size
+                                        && lp.rdata_size == t3.rdata_size
+                                        && core::hint::black_box(diff) == 0
+                                    {
+                                        expected_pe_hash = lp.text_blake3;
+                                        expected_rdata_hash = lp.rdata_blake3;
+                                        expected_structural_hash = lp.pe_structural_blake3;
+                                        trailer_verified = true;
+                                        trailer_requires_vault =
+                                            (t3.build_flags & FLAG_VAULT_EMBEDDED) != 0;
+                                    }
+                                }
+                            }
+                        } else if let Some(t2) = pe_integrity::read_embedded_trailer_v2() {
                             let msg = t2.canonical_payload();
                             let sig = Signature::from_bytes(&t2.ed25519_sig);
                             if vk.verify_strict(&msg, &sig).is_ok() {
@@ -645,12 +697,32 @@ impl ShieldRuntime {
             match pe_vault::read_live_kwsec_section() {
                 Some(vault_blob) => {
                     if let Some(ref lp) = live_pe {
-                        if let Ok(plaintext) = pe_vault::open_vault_blob(
-                            &vault_blob,
-                            &lp.text_blake3,
-                            &lp.rdata_blake3,
-                            pubkey,
-                        ) {
+                        let manifest_bytes_opt: Option<Zeroizing<Vec<u8>>> =
+                            if pe_vault::vault_blob_version(&vault_blob)
+                                == Some(pe_vault::VAULT_VERSION_V2)
+                            {
+                                pe_vault::open_vault_entry_v2(
+                                    &vault_blob,
+                                    pe_sealer::VAULT_V2_MANIFEST_ENTRY,
+                                    &lp.text_blake3,
+                                    &lp.rdata_blake3,
+                                    &lp.pe_structural_blake3,
+                                    &effective_vault_secret,
+                                    pubkey,
+                                )
+                                .ok()
+                                .map(|locked| Zeroizing::new(locked.to_vec()))
+                            } else {
+                                pe_vault::open_vault_blob(
+                                    &vault_blob,
+                                    &lp.text_blake3,
+                                    &lp.rdata_blake3,
+                                    pubkey,
+                                )
+                                .ok()
+                            };
+
+                        if let Some(plaintext) = manifest_bytes_opt {
                             let mut policy_ok = true;
 
                             match serde_json::from_slice::<VaultPolicyManifest>(&plaintext) {
@@ -939,6 +1011,104 @@ impl ShieldRuntime {
         hex::encode(hmac_sha256_key32(&eff_key, msg.as_bytes()))
     }
 
+    pub fn open_vault_v2_entry(
+        &self,
+        entry_name: &str,
+        secret_share: &[u8; 32],
+        verifying_pubkey: &[u8; 32],
+    ) -> Result<envelope::LockedPlaintext, pe_vault::VaultError> {
+        let blob =
+            pe_vault::read_live_kwsec_section().ok_or(pe_vault::VaultError::SectionMissing)?;
+        let lp = pe_integrity::capture_live_pe_integrity()
+            .map_err(|_| pe_vault::VaultError::IntegrityKeyMismatch)?;
+        pe_vault::open_vault_entry_v2(
+            &blob,
+            entry_name,
+            &lp.text_blake3,
+            &lp.rdata_blake3,
+            &lp.pe_structural_blake3,
+            secret_share,
+            verifying_pubkey,
+        )
+    }
+
+    pub fn probe_integrity_poison(&self, acc: &mut u64) {
+        let mut fault: u64 = self.watchdog.tamper_mask();
+        fault |= u64::from(self.watchdog.is_frozen_fast()) << 15;
+        fault |= anti_re::probe_re_environment();
+
+        if let Ok(snap) = pe_integrity::capture_live_pe_integrity() {
+            let mut diff_text = 0u64;
+            for (&a, &b) in snap.text_blake3.iter().zip(self.expected_pe_hash.iter()) {
+                diff_text |= core::hint::black_box((a ^ b) as u64);
+            }
+            let mut diff_struct = 0u64;
+            for (&a, &b) in snap
+                .pe_structural_blake3
+                .iter()
+                .zip(self.expected_structural_hash.iter())
+            {
+                diff_struct |= core::hint::black_box((a ^ b) as u64);
+            }
+            let mut diff_rdata = 0u64;
+            let rdata_mask = u64::from(snap.rdata_size != 0).wrapping_neg();
+            for (&a, &b) in snap
+                .rdata_blake3
+                .iter()
+                .zip(self.expected_rdata_hash.iter())
+            {
+                diff_rdata |= core::hint::black_box((a ^ b) as u64) & rdata_mask;
+            }
+            let live_fault = diff_text
+                | (diff_rdata << 8)
+                | (diff_struct << 16)
+                | (u64::from(snap.text_slack_tampered) << 24)
+                | (u64::from(snap.cfg_pointer_tampered) << 25)
+                | (u64::from(snap.iat_hook_suspects != 0) << 26)
+                | (u64::from(snap.ntdll_antidebug_hook_suspects != 0) << 27);
+            fault |= live_fault;
+        } else {
+            fault |= watchdog::WATCHDOG_FLAG_TEXT_DRIFT;
+        }
+
+        let nz = (fault | fault.wrapping_neg()) >> 63;
+        let mask = nz.wrapping_neg();
+        let mixed = ((*acc)
+            .rotate_left(13)
+            .wrapping_add(fault.wrapping_mul(shield_gen::SHIELD_BUILD_SALT | 1))
+            ^ fault.rotate_right(7)
+            ^ shield_gen::SHIELD_CFF_SALT)
+            | 1;
+        *acc = core::hint::black_box((*acc) | (mixed & mask));
+    }
+
+    pub fn derive_attested_release_key(
+        &self,
+        proof: &ExecutionProof,
+        domain: &[u8],
+        session_nonce: u64,
+        poison_acc: u64,
+    ) -> Zeroizing<[u8; 32]> {
+        let expected_prog = self.policy_program_digest();
+        let mut expected_ctx = self.build_execution_context(session_nonce);
+        expected_ctx.runtime_flags = poison_acc;
+        proof.derive_release_key(domain, &expected_prog, &expected_ctx)
+    }
+
+    pub fn unseal_attested_secret(
+        &self,
+        proof: &ExecutionProof,
+        sealed_secret: &[u8; 32],
+        domain: &[u8],
+        session_nonce: u64,
+        poison_acc: u64,
+    ) -> Zeroizing<[u8; 32]> {
+        let expected_prog = self.policy_program_digest();
+        let mut expected_ctx = self.build_execution_context(session_nonce);
+        expected_ctx.runtime_flags = poison_acc;
+        proof.unseal_secret_with_proof(sealed_secret, domain, &expected_prog, &expected_ctx)
+    }
+
     pub fn compute_vm_attest_mac_v2_bound(
         &self,
         proof: &ExecutionProof,
@@ -947,10 +1117,11 @@ impl ShieldRuntime {
         subject_id: &str,
         session_nonce: u64,
     ) -> String {
-        let attest_secret = shield_gen::unmask_vm_attest_key();
+        let domain = crate::obf_stack_str!("kiwi-shield-vm-attest-v2");
+        let attest_secret =
+            shield_gen::derive_vm_attest_key(0x4B57_4154_5432_5632, domain.as_bytes());
         let expected_prog = self.policy_program_digest();
         let expected_ctx = self.build_execution_context(session_nonce);
-        let domain = crate::obf_str!("kiwi-shield-vm-attest-v2");
         let release_key =
             proof.derive_release_key(domain.as_bytes(), &expected_prog, &expected_ctx);
         let commit = proof.challenge_commitment_bound(

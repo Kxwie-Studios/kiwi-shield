@@ -7,7 +7,7 @@ members = [
 
 [package]
 name = "kiwi-shield"
-version = "1.5.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.80"
 authors = ["Lukas Seidl <lukas.seidl1304@icloud.com>"]
@@ -23,7 +23,7 @@ path = "src/bin/kiwi-shield-seal.rs"
 
 [dependencies]
 kiwi-obf-macro = { path = "macros/kiwi-obf-macro" }
-kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", tag = "v1.5.0" }
+kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git" }
 base64 = "0.22"
 blake3 = { version = "1.5", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
@@ -42,7 +42,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 blake3 = { version = "1.5", features = ["zeroize"] }
 
 [dev-dependencies]
-kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", tag = "v1.5.0", features = ["test-tamper"] }
+kiwi-vm = { git = "https://github.com/Kxwie-Studios/kiwi-vm.git", features = ["test-tamper"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

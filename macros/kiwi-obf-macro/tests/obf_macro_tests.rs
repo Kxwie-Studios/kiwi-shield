@@ -368,3 +368,121 @@ fn kiwi_obf_handles_borrowing_copied_and_strict_with_items() {
         (12u32.rotate_left(3)) ^ 0x55AA
     );
 }
+
+#[kiwi_obf(strict)]
+unsafe fn strict_unsafe_fn_cfg(ptr: *const u64, count: usize) -> u64 {
+    let mut acc = obf_u64!(0x1337_CAFE_0001_0002);
+    let mut i = 0usize;
+    while i < count {
+        let val = *ptr.add(i);
+        if (i & 1) == 0 {
+            acc = acc.wrapping_add(val);
+        } else {
+            acc ^= val.rotate_left(7);
+        }
+        i += 1;
+    }
+    acc
+}
+
+#[kiwi_obf(strict)]
+fn strict_unsafe_block_and_borrows(data: &[u32]) -> u32 {
+    let mut buf = data.to_vec();
+    let ptr = buf.as_ptr();
+    let first = unsafe {
+        let head = *ptr;
+        let doubled = head.wrapping_mul(2);
+        doubled.wrapping_add(1)
+    };
+    let slice = &buf[1..];
+    let tail_sum: u32 = slice.iter().copied().sum();
+    buf.push(first);
+    first.wrapping_add(tail_sum).wrapping_add(buf.len() as u32)
+}
+
+#[kiwi_obf(heavy, strict)]
+fn strict_heavy_nested_loop_and_branches(limit: u64) -> u64 {
+    let mut acc = 0u64;
+    let mut i = 0u64;
+    loop {
+        if i >= limit {
+            break;
+        }
+        i += 1;
+        if i == 3 {
+            continue;
+        }
+        if (i & 1) == 0 {
+            acc = acc.wrapping_add(i * 5);
+        } else {
+            acc ^= i.wrapping_add(11);
+        }
+    }
+    acc
+}
+
+#[kiwi_obf(strict, mba)]
+fn strict_mba_all_ops(a: u64, b: u64, c: i32, d: i32) -> (u64, i32) {
+    let s1 = a.wrapping_add(b);
+    let s2 = s1.wrapping_sub(b ^ 0x55AA_33CC_u64);
+    let s3 = (s2 & a) | (b ^ 0x1234_u64);
+    let s4 = s3.wrapping_mul(a | 1);
+    let mut r = s4;
+    r ^= a;
+    let x1 = c.wrapping_add(d);
+    let x2 = x1.wrapping_sub(d);
+    let x3 = (x2 ^ c) | (x1 & d);
+    let x4 = x3.wrapping_mul(c | 1);
+    (r, x4)
+}
+
+#[test]
+fn v2_strict_cfg_unsafe_loops_borrows_and_mba() {
+    let arr = [10u64, 20, 30, 40];
+    let mut exp_u = 0x1337_CAFE_0001_0002u64;
+    for (i, &v) in arr.iter().enumerate() {
+        if (i & 1) == 0 {
+            exp_u = exp_u.wrapping_add(v);
+        } else {
+            exp_u ^= v.rotate_left(7);
+        }
+    }
+    assert_eq!(
+        unsafe { strict_unsafe_fn_cfg(arr.as_ptr(), arr.len()) },
+        exp_u
+    );
+
+    let data = [5u32, 10, 20];
+    assert_eq!(strict_unsafe_block_and_borrows(&data), (5 * 2 + 1) + 30 + 4);
+
+    let mut exp_loop = 0u64;
+    for i in 1..=8u64 {
+        if i == 3 {
+            continue;
+        }
+        if (i & 1) == 0 {
+            exp_loop = exp_loop.wrapping_add(i * 5);
+        } else {
+            exp_loop ^= i.wrapping_add(11);
+        }
+    }
+    assert_eq!(strict_heavy_nested_loop_and_branches(8), exp_loop);
+
+    for (a, b, c, d) in [
+        (0u64, 0u64, 0i32, 0i32),
+        (u64::MAX, 1u64, i32::MIN, -1i32),
+        (0xDEAD_BEEF_CAFE_BABE, 0x1234_5678_9ABC_DEF0, i32::MAX, 42),
+        (0x8000_0000_0000_0001, 0x7FFF_FFFF_FFFF_FFFF, -12345, 67890),
+    ] {
+        let s1 = a.wrapping_add(b);
+        let s2 = s1.wrapping_sub(b ^ 0x55AA_33CC_u64);
+        let s3 = (s2 & a) | (b ^ 0x1234_u64);
+        let s4 = s3.wrapping_mul(a | 1);
+        let r = s4 ^ a;
+        let x1 = c.wrapping_add(d);
+        let x2 = x1.wrapping_sub(d);
+        let x3 = (x2 ^ c) | (x1 & d);
+        let x4 = x3.wrapping_mul(c | 1);
+        assert_eq!(strict_mba_all_ops(a, b, c, d), (r, x4));
+    }
+}

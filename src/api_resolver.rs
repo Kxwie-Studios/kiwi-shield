@@ -47,7 +47,18 @@ macro_rules! mod_hash {
             $name.as_bytes(),
             $crate::shield_gen::SHIELD_BUILD_SALT,
         );
-        H
+        const LOC: u64 = $crate::obf::site_and_content_hash(
+            concat!(file!(), ":", line!(), ":", column!()).as_bytes(),
+            $name.as_bytes(),
+        );
+        const ROT: u32 = (((LOC >> 5) as u32) % 59) + 3;
+        const MUL: u64 = (LOC.rotate_left(17) ^ $crate::shield_gen::OBF_MUL_A) | 1;
+        const A: u64 = LOC.rotate_right(13) ^ $crate::shield_gen::OBF_WEYL;
+        const C: u64 = LOC.rotate_left(29) ^ $crate::shield_gen::OBF_MUL_B;
+        const M: u64 = LOC.rotate_right(7) ^ $crate::shield_gen::SHIELD_BUILD_SALT;
+        const B: u64 = (H.rotate_left(ROT) ^ C).wrapping_sub(A.wrapping_mul(MUL));
+        const VARIANT: u8 = ((LOC >> 41) as u8) % 6;
+        $crate::obf::synthesize_u64::<VARIANT>(A, B, C, MUL, M, ROT)
     }};
 }
 
@@ -58,7 +69,18 @@ macro_rules! api_hash {
             $name.as_bytes(),
             $crate::shield_gen::SHIELD_BUILD_SALT,
         );
-        H
+        const LOC: u64 = $crate::obf::site_and_content_hash(
+            concat!(file!(), ":", line!(), ":", column!()).as_bytes(),
+            $name.as_bytes(),
+        );
+        const ROT: u32 = (((LOC >> 7) as u32) % 59) + 3;
+        const MUL: u64 = (LOC.rotate_left(23) ^ $crate::shield_gen::OBF_MUL_B) | 1;
+        const A: u64 = LOC.rotate_right(19) ^ $crate::shield_gen::OBF_WEYL;
+        const C: u64 = LOC.rotate_left(31) ^ $crate::shield_gen::OBF_MUL_A;
+        const M: u64 = LOC.rotate_right(11) ^ $crate::shield_gen::SHIELD_BUILD_SALT;
+        const B: u64 = (H.rotate_left(ROT) ^ C).wrapping_sub(A.wrapping_mul(MUL));
+        const VARIANT: u8 = ((LOC >> 43) as u8) % 6;
+        $crate::obf::synthesize_u64::<VARIANT>(A, B, C, MUL, M, ROT)
     }};
 }
 
@@ -721,7 +743,7 @@ unsafe fn resolve_fn_rva_or_forwarder(
                     }
                 }
             }
-            const API_SET_HOSTS: [u64; 6] = [
+            let api_set_hosts: [u64; 6] = [
                 crate::mod_hash!("kernelbase.dll"),
                 crate::mod_hash!("sechost.dll"),
                 crate::mod_hash!("ntdll.dll"),
@@ -729,7 +751,7 @@ unsafe fn resolve_fn_rva_or_forwarder(
                 crate::mod_hash!("combase.dll"),
                 crate::mod_hash!("rpcrt4.dll"),
             ];
-            for host_h in API_SET_HOSTS {
+            for host_h in api_set_hosts {
                 if host_h == next_mod_h {
                     continue;
                 }

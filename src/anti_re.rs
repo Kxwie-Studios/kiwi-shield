@@ -4,6 +4,33 @@ pub const FLAG_UNBACKED_EXEC_THREAD: u64 = 1 << 27;
 pub const FLAG_PAGE_GUARD_TRAP: u64 = 1 << 28;
 pub const FLAG_CRITICAL_FN_HOOKED: u64 = 1 << 29;
 
+pub fn compute_multi_window_body_digest(body: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let dom = crate::obf_stack_str!("kiwi-shield-fn-body-v2");
+    h.update(dom.as_bytes());
+    h.update(&(body.len() as u64).to_le_bytes());
+
+    if body.len() <= 96 {
+        h.update(&[0u8]);
+        h.update(body);
+    } else {
+        let w0_end = 64.min(body.len());
+        let mid_start = body.len() / 2;
+        let w1_start = mid_start.saturating_sub(32);
+        let w1_end = (w1_start + 64).min(body.len());
+        let w2_start = body.len().saturating_sub(64);
+        h.update(&[1u8]);
+        h.update(&body[0..w0_end]);
+        h.update(&[2u8]);
+        h.update(&body[w1_start..w1_end]);
+        h.update(&[3u8]);
+        h.update(&body[w2_start..]);
+        h.update(&[4u8]);
+        h.update(body);
+    }
+    *h.finalize().as_bytes()
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn probe_re_soft_telemetry() -> u64 {
     use core::ffi::c_void;
@@ -140,8 +167,8 @@ pub fn probe_re_soft_telemetry() -> u64 {
             )
         });
 
-        let frida_gum = crate::obf_str!("gum-js-loop");
-        let frida_pool = crate::obf_str!("pool-frida");
+        let frida_gum = crate::obf_stack_str!("gum-js-loop");
+        let frida_pool = crate::obf_stack_str!("pool-frida");
 
         if let (Some(r_snap), Some(r_first), Some(r_next), Some(r_open)) = (
             crate::api_resolver::resolve_export_by_hash(
@@ -501,9 +528,99 @@ fn is_x64_trampoline_at(w: &[u8], pos: usize) -> bool {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -> bool {
+const CRITICAL_FN_COUNT: usize = 13;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn critical_fn_addresses() -> [usize; CRITICAL_FN_COUNT] {
+    [
+        crate::verify_ed25519_jwt as *const () as usize,
+        crate::verify_action_lease as *const () as usize,
+        crate::hmac_sha256_key32 as *const () as usize,
+        crate::envelope::canonical_transcript as *const () as usize,
+        crate::pe_vault::open_vault_blob as *const () as usize,
+        crate::pe_vault::derive_vault_key as *const () as usize,
+        crate::api_resolver::resolve_export_by_hash as *const () as usize,
+        crate::pe_integrity::capture_live_pe_integrity as *const () as usize,
+        crate::pe_integrity::verify_ntdll_syscall_stubs_tiered as *const () as usize,
+        crate::anti_debug::probe_debug_flags as *const () as usize,
+        crate::ShieldRuntime::attest_execution as *const () as usize,
+        probe_re_environment as *const () as usize,
+        crate::syscall::indirect_syscall_stub_addr(),
+    ]
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static CRITICAL_FN_BASELINES: std::sync::OnceLock<[[u8; 32]; CRITICAL_FN_COUNT]> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn resolve_pdata_fn_len(
+    base: *const u8,
+    size_of_image: usize,
+    fn_rva: u32,
+) -> Option<usize> {
+    if *base != b'M' || *base.add(1) != b'Z' {
+        return None;
+    }
+    let e_lfanew =
+        u32::from_le_bytes(core::ptr::read_unaligned(base.add(0x3C) as *const [u8; 4])) as usize;
+    if !(0x40..=0x10_0000).contains(&e_lfanew) || e_lfanew + 24 + 144 > size_of_image {
+        return None;
+    }
+    let nt = base.add(e_lfanew);
+    let opt = nt.add(24);
+    if u16::from_le_bytes(core::ptr::read_unaligned(opt as *const [u8; 2])) != 0x20B {
+        return None;
+    }
+    let dd_base = opt.add(112);
+    let num_dd =
+        u32::from_le_bytes(core::ptr::read_unaligned(dd_base.sub(4) as *const [u8; 4])) as usize;
+    if num_dd <= 3 {
+        return None;
+    }
+    let pdata_rva = u32::from_le_bytes(core::ptr::read_unaligned(
+        dd_base.add(3 * 8) as *const [u8; 4]
+    )) as usize;
+    let pdata_sz = u32::from_le_bytes(core::ptr::read_unaligned(
+        dd_base.add(3 * 8 + 4) as *const [u8; 4]
+    )) as usize;
+    if pdata_rva == 0 || pdata_sz < 12 || pdata_rva.saturating_add(pdata_sz) > size_of_image {
+        return None;
+    }
+    let count = pdata_sz / 12;
+    let table = base.add(pdata_rva);
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ent = table.add(mid * 12);
+        let begin = u32::from_le_bytes(core::ptr::read_unaligned(ent as *const [u8; 4]));
+        let end = u32::from_le_bytes(core::ptr::read_unaligned(ent.add(4) as *const [u8; 4]));
+        if fn_rva < begin {
+            hi = mid;
+        } else if fn_rva >= end {
+            lo = mid + 1;
+        } else {
+            return Some((end - fn_rva) as usize);
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn safe_fn_body_slice<'a>(
+    addr: usize,
+    own_start: usize,
+    own_end: usize,
+) -> Option<(usize, &'a [u8])> {
+    use core::ffi::c_void;
+    use windows::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, PAGE_EXECUTE,
+        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    };
+
     if own_end <= own_start || addr < own_start || addr.saturating_add(5) > own_end {
-        return true;
+        return None;
     }
     let mut target = addr;
     let head = core::slice::from_raw_parts(addr as *const u8, 5);
@@ -511,16 +628,113 @@ unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -
         let rel = i32::from_le_bytes([head[1], head[2], head[3], head[4]]) as isize;
         let resolved = addr.wrapping_add(5).wrapping_add_signed(rel);
         if resolved < own_start || resolved >= own_end {
-            return true;
+            return None;
         }
         target = resolved;
     }
 
-    let win_len = (own_end - target).min(32);
-    if win_len < 2 {
-        return true;
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let sz = VirtualQuery(
+        Some(target as *const c_void),
+        &mut mbi,
+        core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    );
+    let bp = mbi.Protect.0 & 0xFF;
+    let is_exec = bp == PAGE_EXECUTE.0
+        || bp == PAGE_EXECUTE_READ.0
+        || bp == PAGE_EXECUTE_READWRITE.0
+        || bp == PAGE_EXECUTE_WRITECOPY.0;
+    if sz == 0 || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE || !is_exec {
+        return None;
     }
-    let w = core::slice::from_raw_parts(target as *const u8, win_len);
+
+    let region_end = (mbi.BaseAddress as usize)
+        .saturating_add(mbi.RegionSize)
+        .min(own_end);
+    if region_end <= target {
+        return None;
+    }
+    let max_safe = region_end - target;
+    let rva = u32::try_from(target - own_start).ok()?;
+    let size_of_image = own_end - own_start;
+
+    let body_len = match resolve_pdata_fn_len(own_start as *const u8, size_of_image, rva) {
+        Some(plen) if plen >= 2 => plen.min(max_safe).min(4096),
+        _ => {
+            let probe = core::slice::from_raw_parts(target as *const u8, max_safe.min(96));
+            let mut pos = 0usize;
+            while pos < probe.len() {
+                if probe[pos] == 0xC3 {
+                    pos += 1;
+                    break;
+                }
+                match x64_insn_len(&probe[pos..]) {
+                    Some(n) if n > 0 && pos + n <= probe.len() => pos += n,
+                    _ => break,
+                }
+            }
+            pos.max(probe.len().min(32)).min(max_safe)
+        }
+    };
+    if body_len < 2 {
+        return None;
+    }
+    Some((
+        target,
+        core::slice::from_raw_parts(target as *const u8, body_len),
+    ))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn capture_all_critical_fn_baselines(
+    own_start: usize,
+    own_end: usize,
+) -> [[u8; 32]; CRITICAL_FN_COUNT] {
+    let addrs = critical_fn_addresses();
+    let mut out = [[0u8; 32]; CRITICAL_FN_COUNT];
+    unsafe {
+        for (i, &addr) in addrs.iter().enumerate() {
+            if let Some((_, body)) = safe_fn_body_slice(addr, own_start, own_end) {
+                out[i] = compute_multi_window_body_digest(body);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn register_critical_fn_baselines() {
+    if let Some((own_start, own_end)) = unsafe { crate::api_resolver::own_code_bounds() } {
+        let _ = CRITICAL_FN_BASELINES
+            .get_or_init(|| capture_all_critical_fn_baselines(own_start, own_end));
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn register_critical_fn_baselines() {}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn is_critical_fn_hooked(
+    addr: usize,
+    own_start: usize,
+    own_end: usize,
+    expected_digest: Option<&[u8; 32]>,
+) -> bool {
+    let Some((target, body)) = safe_fn_body_slice(addr, own_start, own_end) else {
+        return true;
+    };
+
+    if let Some(exp) = expected_digest {
+        if exp != &[0u8; 32] {
+            let live = compute_multi_window_body_digest(body);
+            if live != *exp {
+                return true;
+            }
+        }
+    }
+
+    let win_len = body.len().min(64);
+    let w = &body[..win_len];
 
     if w[0] == 0xCC || w[0] == 0xC3 || (w[0] == 0xFF && w[1] == 0x25) {
         return true;
@@ -587,6 +801,73 @@ unsafe fn is_critical_fn_hooked(addr: usize, own_start: usize, own_end: usize) -
             }
         }
     }
+
+    if body.len() > 64 {
+        let mut scan_pos = 0usize;
+        while scan_pos < body.len() {
+            if is_x64_trampoline_at(body, scan_pos) {
+                return true;
+            }
+            match x64_insn_len(&body[scan_pos..]) {
+                Some(n) if n > 0 && scan_pos + n <= body.len() => scan_pos += n,
+                _ => scan_pos += 1,
+            }
+        }
+    }
+    false
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn probe_instrumentation_callback() -> bool {
+    use core::ffi::c_void;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    #[repr(C)]
+    struct ProcessInstrumentationCallbackInfo {
+        version: u32,
+        reserved: u32,
+        callback: usize,
+    }
+
+    let cls = kiwi_obf_macro::obf_u32!(0x28);
+    let mut info = ProcessInstrumentationCallbackInfo {
+        version: 0,
+        reserved: 0,
+        callback: 0,
+    };
+    let mut ret_len = 0u32;
+    let proc_h = GetCurrentProcess().0;
+    let info_len = core::mem::size_of::<ProcessInstrumentationCallbackInfo>() as u32;
+
+    if let Some(st) = crate::syscall::indirect_nt_query_information_process(
+        proc_h,
+        cls,
+        (&mut info as *mut ProcessInstrumentationCallbackInfo).cast(),
+        info_len,
+        &mut ret_len,
+    ) {
+        return st == 0 && info.callback != 0;
+    }
+
+    type NtQueryInfoProcFn =
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+    if let Some(raw) = crate::api_resolver::resolve_export_by_hash(
+        crate::mod_hash!("ntdll.dll"),
+        crate::api_hash!("NtQueryInformationProcess"),
+    ) {
+        let nt_qip: NtQueryInfoProcFn = core::mem::transmute(raw);
+        if nt_qip(
+            proc_h,
+            cls,
+            (&mut info as *mut ProcessInstrumentationCallbackInfo).cast(),
+            info_len,
+            &mut ret_len,
+        ) == 0
+            && info.callback != 0
+        {
+            return true;
+        }
+    }
     false
 }
 
@@ -603,6 +884,10 @@ pub fn probe_re_environment() -> u64 {
         let kd_byte = core::ptr::read_volatile(kd_ptr);
         if (kd_byte & 0x03) == 0x03 {
             mask |= FLAG_KERNEL_DEBUGGER;
+        }
+
+        if probe_instrumentation_callback() {
+            mask |= FLAG_INSTRUMENTATION_CB;
         }
 
         type NtQuerySystemInfoFn =
@@ -710,22 +995,11 @@ pub fn probe_re_environment() -> u64 {
             }
         }
 
-        let critical_fns: [usize; 12] = [
-            crate::verify_ed25519_jwt as *const () as usize,
-            crate::verify_action_lease as *const () as usize,
-            crate::hmac_sha256_key32 as *const () as usize,
-            crate::envelope::canonical_transcript as *const () as usize,
-            crate::pe_vault::open_vault_blob as *const () as usize,
-            crate::pe_vault::derive_vault_key as *const () as usize,
-            crate::api_resolver::resolve_export_by_hash as *const () as usize,
-            crate::pe_integrity::capture_live_pe_integrity as *const () as usize,
-            crate::pe_integrity::verify_ntdll_syscall_stubs_tiered as *const () as usize,
-            crate::anti_debug::probe_debug_flags as *const () as usize,
-            crate::ShieldRuntime::attest_execution as *const () as usize,
-            probe_re_environment as *const () as usize,
-        ];
-        for addr in critical_fns {
-            if is_critical_fn_hooked(addr, own_image_start, own_image_end) {
+        let baselines = CRITICAL_FN_BASELINES
+            .get_or_init(|| capture_all_critical_fn_baselines(own_image_start, own_image_end));
+        let critical_fns = critical_fn_addresses();
+        for (i, &addr) in critical_fns.iter().enumerate() {
+            if is_critical_fn_hooked(addr, own_image_start, own_image_end, Some(&baselines[i])) {
                 mask |= FLAG_CRITICAL_FN_HOOKED;
                 break;
             }
@@ -753,7 +1027,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anti_re_probe_runs_cleanly_on_legit_machine() {
+    fn anti_re_probe_and_multi_window_body_checksums_work_cleanly() {
+        register_critical_fn_baselines();
         assert_eq!(probe_re_environment(), 0);
+        assert!(unsafe { !probe_instrumentation_callback() });
+
+        let (own_start, own_end) = unsafe { crate::api_resolver::own_code_bounds().unwrap() };
+        let baselines = CRITICAL_FN_BASELINES.get().expect("baselines registered");
+        let addrs = critical_fn_addresses();
+        for (i, &addr) in addrs.iter().enumerate() {
+            assert_ne!(baselines[i], [0u8; 32], "critical fn {i} baseline missing");
+            assert!(
+                !unsafe { is_critical_fn_hooked(addr, own_start, own_end, Some(&baselines[i])) },
+                "false positive on critical fn {i}"
+            );
+            let mut wrong_baseline = baselines[i];
+            wrong_baseline[0] ^= 0xFF;
+            assert!(
+                unsafe { is_critical_fn_hooked(addr, own_start, own_end, Some(&wrong_baseline)) },
+                "failed to detect body checksum mismatch on critical fn {i}"
+            );
+        }
+
+        let clean = vec![0x90u8; 320];
+        let d_clean = compute_multi_window_body_digest(&clean);
+        for offset in [0usize, 160, 319] {
+            let mut patched = clean.clone();
+            patched[offset] ^= 0x01;
+            assert_ne!(compute_multi_window_body_digest(&patched), d_clean);
+        }
     }
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.0.0
+
+### Added
+- **Control-flow flattener v2 and AST MBA (`kiwi-obf-macro`)**: Replaced the single-arm fallback planner with a borrow-liveness and statement-grouping CFG lowerer that handles `unsafe fn`, `unsafe { ... }` blocks (without emitting `unsafe` in `#![forbid(unsafe_code)]` crates), `if`/`else`, `while`, `loop`, shadowing, and crypto or closure calls. State transitions now run through an input-coupled 2-lane quadratic permutation polynomial cipher with per-function 16-entry nibble S-box Feistel rounds and a 2-level nested dispatcher under `#[kiwi_obf(heavy)]`, asymmetric disguised-twin degree-3 Rivest polynomial and shifted nibble S-box opaque predicates (removing symmetric `P(x) != P(x ^ d)` patterns), and `black_box`-barriered 3-variable and odd-conjugated AST mixed boolean-arithmetic rewriting (including `wrapping_mul`) under `#[kiwi_obf(mba)]` (on by default in `heavy`).
+- **PE Vault v2 and keyed commitment trailer (`pe_vault`, `pe_sealer`, `pe_integrity`, `kiwi-shield-seal`)**: Added `VAULT_VERSION_V2`, 256-round iterated keyed BLAKE3 stretching in `derive_vault_key_v2` (binding `salt`, `.text`, `.rdata`, structural hash, and an external 32-byte secret share to stop offline static decryption), and a per-entry encrypted binary TLV table (`seal_vault_tlv_v2` / `open_vault_entry_v2`) with branchless KCV key mixing that decrypts only the requested entry into `VirtualLock`'d `LockedPlaintext`. Added `SignedIntegrityCommitment` (`KWSIGV3!`), `seal_pe_bytes_v2`, `verify_sealed_pe_bytes_v2`, and `--vault-v2` / `--vault-secret` flags on `kiwi-shield-seal`.
+- **Zero-heap `ObfStr<N>`, polymorphic ciphers, whitebox secrets, and synthesized API hashes (`obf`, `api_resolver`, `build.rs`)**: Added stack-only `ObfStr<N>` and `obf_stack_str!`, expanded `obf_str!` / `obf_bytes!` across 4 per-callsite cipher families (4-round byte Feistel, ARX-CBC, 2-share masked S-box stream, rolling affine) with coprime-stride affine-permuted byte decryption order, routed `mod_hash!` and `api_hash!` through runtime MBA synthesis so raw hash immediates do not land in `.text` or `.rdata`, and replaced static XOR shares in `build.rs` with an 8-round build-generated whitebox S-box/Feistel network (`shield_gen::derive_vm_attest_key`).
+- **Silent poison attestation and `kiwi-vm` v2.0.0 integration (`lib`, `pe_integrity`)**: Added `ShieldRuntime::probe_integrity_poison`, `derive_attested_release_key`, `unseal_attested_secret`, `open_vault_v2_entry`, `initialize_with_vault_secret`, and `register_shield_integrity_snapshot` wired to `kiwi-vm` v2.0.0.
+
+### Fixed
+- **Watchdog cryptographic chain verification (`watchdog`)**: Replaced the weak `heartbeat_chain != initial_chain_seed` check in `is_frozen()` and `is_frozen_fast()` with seqlock-synchronized MAC and cryptographic recurrence verification under `chain_key`, cross-checked against monotonic `Instant` and `KUSER_SHARED_DATA` ticks.
+- **Full-body critical function integrity and `ProcessInstrumentationCallback` (`anti_re`, `syscall`)**: Upgraded `is_critical_fn_hooked` from 32-byte prologues to `.pdata`-bounded multi-window BLAKE3 body checksums covering `kiwi_indirect_syscall`, and wired `FLAG_INSTRUMENTATION_CB` to query `ProcessInstrumentationCallback` (`0x28`) through `NtQueryInformationProcess`.
+- **Removed unreachable post-return loop (`kiwi-obf-macro`)**: Merged pre-states, flattened CFG blocks, and post-states into one `'__kw_disp` loop so post-states run before returning rather than sitting dead after `break`.
+
 ## v1.5.0
 
 ### Added
@@ -38,7 +51,7 @@
 - Statement-level AST CFG flattening (`#[kiwi_obf]`, `#[kiwi_obf(heavy)]`) with rolling data-flow state masks, zero `unsafe` (`#![forbid(unsafe_code)]` compatible), and new proc-macros (`obf_bytes!`, `obf_wstr!`, `obf_cstr!`, `obf_u32!`, `obf_u64!`, `obf_opaque_true!`, `obf_opaque_false!`).
 - Context-bound VM attestation (`compute_vm_attest_mac_bound`) and envelope unwrapping (`unwrap_envelope_bound`) paired with `kiwi-vm v1.2.0`.
 - PE structural integrity digest (EntryPoint, DllCharacteristics, critical DataDirectories, non-vault sections, `.pdata`), `.text` slack-cave & LoadConfig CFG pointer verification, Delay-Load IAT + System32 PEB target validation, tiered 24-byte `ntdll.dll` stub checking, and fast seek-based trailer loading.
-- Zero-syscall `KUSER_SHARED_DATA` debugger/SpeedHack checks, `PEB->ProcessHeap` debug flag scan, multi-thread `DR0`–`DR3`/`DR7` scan, parent-process & Frida thread-name passive probes, and bogus-length + query-back `ThreadHideFromDebugger`.
+- Zero-syscall `KUSER_SHARED_DATA` debugger/SpeedHack checks, `PEB->ProcessHeap` debug flag scan, multi-thread `DR0`-`DR3`/`DR7` scan, parent-process & Frida thread-name passive probes, and bogus-length + query-back `ThreadHideFromDebugger`.
 - Zero-IAT `monitor_guard` using compile-time hashed processes, `QueryDosDeviceW` probes, aligned ETW denylist, and localhost MITM proxy soft check.
 - `KIWI_SHIELD_REQUIRE_SECRET=1` CI enforcement, `verify_strict()` + `!is_weak()` Ed25519 checks, and `zeroize` features across cryptographic crates.
 

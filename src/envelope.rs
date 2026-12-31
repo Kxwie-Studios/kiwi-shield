@@ -35,6 +35,15 @@ unsafe impl Sync for LockedPlaintext {}
 
 #[cfg(windows)]
 impl LockedPlaintext {
+    pub(crate) fn decrypt_in_place_locked_raw(
+        cipher: &ChaCha20Poly1305,
+        nonce: &Nonce,
+        aad: &[u8],
+        ciphertext_with_tag: &[u8],
+    ) -> Result<Self, ()> {
+        Self::decrypt_in_place_locked(cipher, nonce, aad, ciphertext_with_tag).map_err(|_| ())
+    }
+
     fn decrypt_in_place_locked(
         cipher: &ChaCha20Poly1305,
         nonce: &Nonce,
@@ -161,6 +170,15 @@ pub struct LockedPlaintext {
 
 #[cfg(not(windows))]
 impl LockedPlaintext {
+    pub(crate) fn decrypt_in_place_locked_raw(
+        cipher: &ChaCha20Poly1305,
+        nonce: &Nonce,
+        aad: &[u8],
+        ciphertext_with_tag: &[u8],
+    ) -> Result<Self, ()> {
+        Self::decrypt_in_place_locked(cipher, nonce, aad, ciphertext_with_tag).map_err(|_| ())
+    }
+
     fn decrypt_in_place_locked(
         cipher: &ChaCha20Poly1305,
         nonce: &Nonce,

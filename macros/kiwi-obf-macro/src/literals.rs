@@ -105,6 +105,24 @@ impl Parse for ObfBytesInput {
     }
 }
 
+fn feistel4_round_f(r: u8, rk: u8) -> u8 {
+    let x = (r ^ rk).wrapping_mul(0x0D).wrapping_add(rk >> 1);
+    (x ^ (x >> 3)) & 0x0F
+}
+
+fn feistel4_encrypt(plain: u8, ks: u64) -> u8 {
+    let mut l = (plain >> 4) & 0x0F;
+    let mut r = plain & 0x0F;
+    for round in 0..4u32 {
+        let rk = ((ks >> (round * 8)) & 0x0F) as u8;
+        let nl = r;
+        let nr = l ^ feistel4_round_f(r, rk);
+        l = nl;
+        r = nr;
+    }
+    (l << 4) | (r & 0x0F)
+}
+
 fn emit_encrypted_u8_array(domain: &str, plain: &[u8]) -> proc_macro2::TokenStream {
     let n = plain.len();
     if n == 0 {
@@ -113,6 +131,7 @@ fn emit_encrypted_u8_array(domain: &str, plain: &[u8]) -> proc_macro2::TokenStre
 
     let (line, col) = callsite_loc();
     let mut rng = MacroRng::for_callsite(domain, plain, line, col);
+    let family = (rng.next_u64() & 3) as u8;
 
     let key = rng.next_u64();
     let k_rot = rng.next_range(5, 59);
@@ -124,61 +143,247 @@ fn emit_encrypted_u8_array(domain: &str, plain: &[u8]) -> proc_macro2::TokenStre
     let mul_a = rng.next_odd_u64();
     let mul_b = rng.next_odd_u64();
     let fb_mul = rng.next_odd_u64();
-    let r1 = rng.next_range(1, 7);
-    let r2 = rng.next_range(1, 7);
-    let fb_rot = rng.next_range(1, 7);
 
-    let mut state = key;
-    let mut prev: u8 = ((key >> 11) & 0xFF) as u8;
-    let mut cipher = Vec::with_capacity(n);
-
-    for (idx, &p) in plain.iter().enumerate() {
-        let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
-            ^ (prev as u64).wrapping_mul(fb_mul);
-        z = (z ^ (z >> 29)).wrapping_mul(mul_a);
-        z = (z ^ (z >> 27)).wrapping_mul(mul_b);
-        state = z ^ (z >> 31);
-
-        let k1 = (state & 0xFF) as u8;
-        let k2 = ((state >> 24) & 0xFF) as u8;
-
-        let mid = p.rotate_left(r1).wrapping_add(k1) ^ prev.rotate_left(fb_rot);
-
-        let c = (mid.rotate_left(r2) ^ k2).wrapping_add(k1 ^ prev);
-        cipher.push(c);
-        prev = c;
-    }
-
-    quote! {
-        {
-            const __KW_CT: [u8; #n] = [#(#cipher),*];
-            let __kw_ka: u64 = ::core::hint::black_box(#k_a as u64);
-            let __kw_kb: u64 = ::core::hint::black_box(#k_b as u64);
-            let __kw_kc: u64 = ::core::hint::black_box(#k_c as u64);
-            let mut __kw_st: u64 = ::core::hint::black_box(
-                (__kw_ka.wrapping_add(__kw_kb)).rotate_right(#k_rot) ^ __kw_kc
-            );
-            let mut __kw_prev: u8 = ::core::hint::black_box(((__kw_st >> 11) & 0xFF) as u8);
-            let mut __kw_out: [u8; #n] = [0u8; #n];
-            let mut __kw_i: usize = 0;
-            while __kw_i < #n {
-                let __kw_c: u8 = ::core::hint::black_box(__KW_CT[__kw_i]);
-                let mut __kw_z: u64 = __kw_st
-                    .wrapping_add((__kw_i as u64).wrapping_mul(#weyl as u64))
-                    ^ (__kw_prev as u64).wrapping_mul(#fb_mul as u64);
-                __kw_z = (__kw_z ^ (__kw_z >> 29)).wrapping_mul(#mul_a as u64);
-                __kw_z = (__kw_z ^ (__kw_z >> 27)).wrapping_mul(#mul_b as u64);
-                __kw_st = ::core::hint::black_box(__kw_z ^ (__kw_z >> 31));
-                let __kw_k1: u8 = (__kw_st & 0xFF) as u8;
-                let __kw_k2: u8 = ((__kw_st >> 24) & 0xFF) as u8;
-                let __kw_mid: u8 = (__kw_c.wrapping_sub(__kw_k1 ^ __kw_prev) ^ __kw_k2).rotate_right(#r2);
-                __kw_out[__kw_i] = (__kw_mid ^ __kw_prev.rotate_left(#fb_rot))
-                    .wrapping_sub(__kw_k1)
-                    .rotate_right(#r1);
-                __kw_prev = __kw_c;
-                __kw_i += 1;
+    match family {
+        0 => {
+            let fb_rot = rng.next_range(1, 7);
+            let mut state = key;
+            let mut prev: u8 = ((key >> 11) & 0xFF) as u8;
+            let mut cipher = Vec::with_capacity(n);
+            for (idx, &p) in plain.iter().enumerate() {
+                let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
+                    ^ (prev as u64).wrapping_mul(fb_mul);
+                z = (z ^ (z >> 29)).wrapping_mul(mul_a);
+                z = (z ^ (z >> 27)).wrapping_mul(mul_b);
+                state = z ^ (z >> 31);
+                let whitened = p ^ prev.rotate_left(fb_rot);
+                let c = feistel4_encrypt(whitened, state) ^ ((state >> 40) as u8);
+                cipher.push(c);
+                prev = c;
             }
-            ::core::hint::black_box(__kw_out)
+            quote! {
+                {
+                    const __KW_CT: [u8; #n] = [#(#cipher),*];
+                    let __kw_ka: u64 = ::core::hint::black_box(#k_a as u64);
+                    let __kw_kb: u64 = ::core::hint::black_box(#k_b as u64);
+                    let __kw_kc: u64 = ::core::hint::black_box(#k_c as u64);
+                    let mut __kw_st: u64 = ::core::hint::black_box(
+                        (__kw_ka.wrapping_add(__kw_kb)).rotate_right(#k_rot) ^ __kw_kc
+                    );
+                    let mut __kw_prev: u8 = ::core::hint::black_box(((__kw_st >> 11) & 0xFF) as u8);
+                    let mut __kw_out: [u8; #n] = [0u8; #n];
+                    let mut __kw_i: usize = 0;
+                    while __kw_i < #n {
+                        let __kw_c: u8 = ::core::hint::black_box(__KW_CT[__kw_i]);
+                        let mut __kw_z: u64 = __kw_st
+                            .wrapping_add((__kw_i as u64).wrapping_mul(#weyl as u64))
+                            ^ (__kw_prev as u64).wrapping_mul(#fb_mul as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 29)).wrapping_mul(#mul_a as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 27)).wrapping_mul(#mul_b as u64);
+                        __kw_st = ::core::hint::black_box(__kw_z ^ (__kw_z >> 31));
+                        let __kw_e: u8 = __kw_c ^ ((__kw_st >> 40) as u8);
+                        let mut __kw_l: u8 = (__kw_e >> 4) & 0x0F;
+                        let mut __kw_r: u8 = __kw_e & 0x0F;
+                        let mut __kw_rd: u32 = 4;
+                        while __kw_rd > 0 {
+                            __kw_rd -= 1;
+                            let __kw_rk: u8 = ((__kw_st >> (__kw_rd * 8)) & 0x0F) as u8;
+                            let __kw_fx: u8 = (__kw_l ^ __kw_rk)
+                                .wrapping_mul(0x0D)
+                                .wrapping_add(__kw_rk >> 1);
+                            let __kw_f: u8 = (__kw_fx ^ (__kw_fx >> 3)) & 0x0F;
+                            let __kw_pl: u8 = __kw_r ^ __kw_f;
+                            __kw_r = __kw_l;
+                            __kw_l = __kw_pl;
+                        }
+                        __kw_out[__kw_i] = ((__kw_l << 4) | (__kw_r & 0x0F))
+                            ^ __kw_prev.rotate_left(#fb_rot);
+                        __kw_prev = __kw_c;
+                        __kw_i += 1;
+                    }
+                    ::core::hint::black_box(__kw_out)
+                }
+            }
+        }
+        1 => {
+            let r1 = rng.next_range(1, 7);
+            let r2 = rng.next_range(1, 7);
+            let fb_rot = rng.next_range(1, 7);
+            let mut state = key;
+            let mut prev: u8 = ((key >> 11) & 0xFF) as u8;
+            let mut cipher = Vec::with_capacity(n);
+            for (idx, &p) in plain.iter().enumerate() {
+                let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
+                    ^ (prev as u64).wrapping_mul(fb_mul);
+                z = (z ^ (z >> 29)).wrapping_mul(mul_a);
+                z = (z ^ (z >> 27)).wrapping_mul(mul_b);
+                state = z ^ (z >> 31);
+                let k1 = (state & 0xFF) as u8;
+                let k2 = ((state >> 24) & 0xFF) as u8;
+                let mid = p.rotate_left(r1).wrapping_add(k1) ^ prev.rotate_left(fb_rot);
+                let c = (mid.rotate_left(r2) ^ k2).wrapping_add(k1 ^ prev);
+                cipher.push(c);
+                prev = c;
+            }
+            quote! {
+                {
+                    const __KW_CT: [u8; #n] = [#(#cipher),*];
+                    let __kw_ka: u64 = ::core::hint::black_box(#k_a as u64);
+                    let __kw_kb: u64 = ::core::hint::black_box(#k_b as u64);
+                    let __kw_kc: u64 = ::core::hint::black_box(#k_c as u64);
+                    let mut __kw_st: u64 = ::core::hint::black_box(
+                        (__kw_ka.wrapping_add(__kw_kb)).rotate_right(#k_rot) ^ __kw_kc
+                    );
+                    let mut __kw_prev: u8 = ::core::hint::black_box(((__kw_st >> 11) & 0xFF) as u8);
+                    let mut __kw_out: [u8; #n] = [0u8; #n];
+                    let mut __kw_i: usize = 0;
+                    while __kw_i < #n {
+                        let __kw_c: u8 = ::core::hint::black_box(__KW_CT[__kw_i]);
+                        let mut __kw_z: u64 = __kw_st
+                            .wrapping_add((__kw_i as u64).wrapping_mul(#weyl as u64))
+                            ^ (__kw_prev as u64).wrapping_mul(#fb_mul as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 29)).wrapping_mul(#mul_a as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 27)).wrapping_mul(#mul_b as u64);
+                        __kw_st = ::core::hint::black_box(__kw_z ^ (__kw_z >> 31));
+                        let __kw_k1: u8 = (__kw_st & 0xFF) as u8;
+                        let __kw_k2: u8 = ((__kw_st >> 24) & 0xFF) as u8;
+                        let __kw_mid: u8 =
+                            (__kw_c.wrapping_sub(__kw_k1 ^ __kw_prev) ^ __kw_k2).rotate_right(#r2);
+                        __kw_out[__kw_i] = (__kw_mid ^ __kw_prev.rotate_left(#fb_rot))
+                            .wrapping_sub(__kw_k1)
+                            .rotate_right(#r1);
+                        __kw_prev = __kw_c;
+                        __kw_i += 1;
+                    }
+                    ::core::hint::black_box(__kw_out)
+                }
+            }
+        }
+        2 => {
+            let mut sbox = [0u8; 16];
+            for (i, slot) in sbox.iter_mut().enumerate() {
+                *slot = i as u8;
+            }
+            rng.shuffle(&mut sbox);
+            let mut inv_sbox = [0u8; 16];
+            for (i, &v) in sbox.iter().enumerate() {
+                inv_sbox[v as usize] = i as u8;
+            }
+            let sb_idx_mask = (rng.next_u64() as u8) & 0x0F;
+            let sb_out_mask = (rng.next_u64() as u8) | 1;
+            let mut masked_inv = [0u8; 16];
+            for i in 0..16usize {
+                masked_inv[i ^ (sb_idx_mask as usize)] = inv_sbox[i] ^ sb_out_mask;
+            }
+
+            let mut state = key;
+            let mut prev: u8 = ((key >> 15) & 0xFF) as u8;
+            let mut cipher = Vec::with_capacity(n);
+            for (idx, &p) in plain.iter().enumerate() {
+                let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
+                    ^ (prev as u64).wrapping_mul(fb_mul);
+                z = (z ^ (z >> 29)).wrapping_mul(mul_a);
+                z = (z ^ (z >> 27)).wrapping_mul(mul_b);
+                state = z ^ (z >> 31);
+                let k1 = (state & 0xFF) as u8;
+                let k2 = ((state >> 32) & 0xFF) as u8;
+                let x = p ^ k1 ^ prev;
+                let sub = (sbox[(x >> 4) as usize] << 4) | sbox[(x & 0x0F) as usize];
+                let c = sub.wrapping_add(k2);
+                cipher.push(c);
+                prev = c;
+            }
+            quote! {
+                {
+                    const __KW_CT: [u8; #n] = [#(#cipher),*];
+                    const __KW_ISBOX: [u8; 16] = [#(#masked_inv),*];
+                    let __kw_ka: u64 = ::core::hint::black_box(#k_a as u64);
+                    let __kw_kb: u64 = ::core::hint::black_box(#k_b as u64);
+                    let __kw_kc: u64 = ::core::hint::black_box(#k_c as u64);
+                    let mut __kw_st: u64 = ::core::hint::black_box(
+                        (__kw_ka.wrapping_add(__kw_kb)).rotate_right(#k_rot) ^ __kw_kc
+                    );
+                    let mut __kw_prev: u8 = ::core::hint::black_box(((__kw_st >> 15) & 0xFF) as u8);
+                    let mut __kw_out: [u8; #n] = [0u8; #n];
+                    let mut __kw_i: usize = 0;
+                    while __kw_i < #n {
+                        let __kw_c: u8 = ::core::hint::black_box(__KW_CT[__kw_i]);
+                        let mut __kw_z: u64 = __kw_st
+                            .wrapping_add((__kw_i as u64).wrapping_mul(#weyl as u64))
+                            ^ (__kw_prev as u64).wrapping_mul(#fb_mul as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 29)).wrapping_mul(#mul_a as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 27)).wrapping_mul(#mul_b as u64);
+                        __kw_st = ::core::hint::black_box(__kw_z ^ (__kw_z >> 31));
+                        let __kw_k1: u8 = (__kw_st & 0xFF) as u8;
+                        let __kw_k2: u8 = ((__kw_st >> 32) & 0xFF) as u8;
+                        let __kw_s: u8 = __kw_c.wrapping_sub(__kw_k2);
+                        let __kw_hi: u8 = (__KW_ISBOX[((__kw_s >> 4) ^ #sb_idx_mask) as usize]
+                            ^ #sb_out_mask)
+                            & 0x0F;
+                        let __kw_lo: u8 = (__KW_ISBOX[((__kw_s & 0x0F) ^ #sb_idx_mask) as usize]
+                            ^ #sb_out_mask)
+                            & 0x0F;
+                        __kw_out[__kw_i] = ((__kw_hi << 4) | __kw_lo) ^ __kw_k1 ^ __kw_prev;
+                        __kw_prev = __kw_c;
+                        __kw_i += 1;
+                    }
+                    ::core::hint::black_box(__kw_out)
+                }
+            }
+        }
+        _ => {
+            let rot = rng.next_range(1, 7);
+            let mut state = key;
+            let mut prev: u8 = ((key >> 19) & 0xFF) as u8;
+            let mut cipher = Vec::with_capacity(n);
+            for (idx, &p) in plain.iter().enumerate() {
+                let mut z = state.wrapping_add((idx as u64).wrapping_mul(weyl))
+                    ^ (prev as u64).wrapping_mul(fb_mul);
+                z = (z ^ (z >> 29)).wrapping_mul(mul_a);
+                z = (z ^ (z >> 27)).wrapping_mul(mul_b);
+                state = z ^ (z >> 31);
+                let a = ((state & 0xFF) as u8) | 1;
+                let b = ((state >> 16) & 0xFF) as u8;
+                let c = p.wrapping_mul(a).wrapping_add(b).rotate_left(rot) ^ prev;
+                cipher.push(c);
+                prev = c;
+            }
+            quote! {
+                {
+                    const __KW_CT: [u8; #n] = [#(#cipher),*];
+                    let __kw_ka: u64 = ::core::hint::black_box(#k_a as u64);
+                    let __kw_kb: u64 = ::core::hint::black_box(#k_b as u64);
+                    let __kw_kc: u64 = ::core::hint::black_box(#k_c as u64);
+                    let mut __kw_st: u64 = ::core::hint::black_box(
+                        (__kw_ka.wrapping_add(__kw_kb)).rotate_right(#k_rot) ^ __kw_kc
+                    );
+                    let mut __kw_prev: u8 = ::core::hint::black_box(((__kw_st >> 19) & 0xFF) as u8);
+                    let mut __kw_out: [u8; #n] = [0u8; #n];
+                    let mut __kw_i: usize = 0;
+                    while __kw_i < #n {
+                        let __kw_c: u8 = ::core::hint::black_box(__KW_CT[__kw_i]);
+                        let mut __kw_z: u64 = __kw_st
+                            .wrapping_add((__kw_i as u64).wrapping_mul(#weyl as u64))
+                            ^ (__kw_prev as u64).wrapping_mul(#fb_mul as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 29)).wrapping_mul(#mul_a as u64);
+                        __kw_z = (__kw_z ^ (__kw_z >> 27)).wrapping_mul(#mul_b as u64);
+                        __kw_st = ::core::hint::black_box(__kw_z ^ (__kw_z >> 31));
+                        let __kw_a: u8 = ((__kw_st & 0xFF) as u8) | 1;
+                        let __kw_b: u8 = ((__kw_st >> 16) & 0xFF) as u8;
+                        let mut __kw_inv: u8 = __kw_a;
+                        __kw_inv = __kw_inv.wrapping_mul(2u8.wrapping_sub(__kw_a.wrapping_mul(__kw_inv)));
+                        __kw_inv = __kw_inv.wrapping_mul(2u8.wrapping_sub(__kw_a.wrapping_mul(__kw_inv)));
+                        __kw_inv = __kw_inv.wrapping_mul(2u8.wrapping_sub(__kw_a.wrapping_mul(__kw_inv)));
+                        __kw_out[__kw_i] = (__kw_c ^ __kw_prev)
+                            .rotate_right(#rot)
+                            .wrapping_sub(__kw_b)
+                            .wrapping_mul(__kw_inv);
+                        __kw_prev = __kw_c;
+                        __kw_i += 1;
+                    }
+                    ::core::hint::black_box(__kw_out)
+                }
+            }
         }
     }
 }
@@ -478,21 +683,17 @@ pub fn expand_obf_opaque_true(input: TokenStream) -> TokenStream {
     }
     let (line, col) = callsite_loc();
     let mut rng = MacroRng::for_callsite("obf_opaque_true", b"true", line, col);
-    let variant = (rng.next_u64() % 8) as u8;
     let rot = rng.next_range(5, 59);
-    let salt = rng.next_u64();
     let seed_a = rng.next_u64();
     let seed_b = rng.next_u64();
     let pred = emit_opaque_true(
-        variant,
         quote! {
             ((&__kw_ent_m as *const u8) as usize as u64)
                 .rotate_left(#rot)
                 ^ ::core::hint::black_box(#seed_a as u64)
                 ^ ::core::hint::black_box(#seed_b as u64)
         },
-        rng.next_range(5, 59),
-        salt,
+        &mut rng,
     );
 
     TokenStream::from(quote! {
@@ -509,21 +710,17 @@ pub fn expand_obf_opaque_false(input: TokenStream) -> TokenStream {
     }
     let (line, col) = callsite_loc();
     let mut rng = MacroRng::for_callsite("obf_opaque_false", b"false", line, col);
-    let variant = (rng.next_u64() % 8) as u8;
     let rot = rng.next_range(5, 59);
-    let salt = rng.next_u64();
     let seed_a = rng.next_u64();
     let seed_b = rng.next_u64();
     let pred = emit_opaque_false(
-        variant,
         quote! {
             ((&__kw_ent_m as *const u8) as usize as u64)
                 .rotate_left(#rot)
                 ^ ::core::hint::black_box(#seed_a as u64)
                 ^ ::core::hint::black_box(#seed_b as u64)
         },
-        rng.next_range(5, 59),
-        salt,
+        &mut rng,
     );
 
     TokenStream::from(quote! {

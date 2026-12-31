@@ -706,3 +706,118 @@ fn v14_explicit_unit_return_shadowing_and_multibyte_nop_slack() {
     valid_low_s[63] = 1;
     assert!(kiwi_shield::tpm_dpop::is_p256_low_s(&valid_low_s));
 }
+
+#[kiwi_shield::kiwi_obf(strict)]
+fn strict_v2_crypto_and_unsafe_pipeline(
+    msg: &[u8],
+    sig_bytes: &[u8; 64],
+    pubkey: &[u8; 32],
+    rounds: usize,
+) -> Option<[u8; 32]> {
+    let tag_heap = kiwi_shield::obf_str!("kiwi-v2-strict-tag");
+    let tag_stack = kiwi_shield::obf_stack_str!("kiwi-v2-stack-tag");
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(pubkey).ok()?;
+    let sig = ed25519_dalek::Signature::from_bytes(sig_bytes);
+    if vk.verify_strict(msg, &sig).is_err() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag_heap.as_bytes());
+    hasher.update(tag_stack.as_bytes());
+    let mut i = 0usize;
+    let mut salt = kiwi_shield::obf_u64!(0x517C_C1B7_2722_0A95);
+    let mix = |x: u64, r: u32| x.rotate_left(r) ^ 0x9E37_79B9_7F4A_7C15;
+    while i < rounds {
+        salt = mix(salt.wrapping_add(i as u64), 7);
+        let first_byte = unsafe {
+            if msg.is_empty() {
+                0u8
+            } else {
+                *msg.as_ptr()
+            }
+        };
+        hasher.update(&salt.to_le_bytes());
+        hasher.update(&[first_byte]);
+        i += 1;
+    }
+    hasher.update(msg);
+    Some(*hasher.finalize().as_bytes())
+}
+
+#[test]
+fn v2_strict_kiwi_obf_with_obf_str_blake3_verifying_key_closures_and_unsafe() {
+    let sk = SigningKey::generate(&mut OsRng);
+    let pk = sk.verifying_key().to_bytes();
+    let msg = b"kiwi-shield-v2-strict-cfg-payload";
+    let sig = sk.sign(msg).to_bytes();
+
+    let digest = strict_v2_crypto_and_unsafe_pipeline(msg, &sig, &pk, 3)
+        .expect("valid signature must pass strict pipeline");
+    let mut bad_sig = sig;
+    bad_sig[0] ^= 1;
+    assert!(strict_v2_crypto_and_unsafe_pipeline(msg, &bad_sig, &pk, 3).is_none());
+
+    let mut exp = blake3::Hasher::new();
+    exp.update(b"kiwi-v2-strict-tag");
+    exp.update(b"kiwi-v2-stack-tag");
+    let mut salt = 0x517C_C1B7_2722_0A95u64;
+    for i in 0..3usize {
+        salt = salt.wrapping_add(i as u64).rotate_left(7) ^ 0x9E37_79B9_7F4A_7C15;
+        exp.update(&salt.to_le_bytes());
+        exp.update(&[msg[0]]);
+    }
+    exp.update(msg);
+    assert_eq!(digest, *exp.finalize().as_bytes());
+}
+
+#[test]
+fn v2_poison_accumulator_snapshot_and_kiwi_vm_v2_secret_release() {
+    let snap = kiwi_shield::register_shield_integrity_snapshot().expect("register snapshot");
+    let cached = kiwi_shield::registered_shield_integrity_snapshot().expect("cached snapshot");
+    assert_eq!(snap.text_blake3, cached.text_blake3);
+
+    let rt = ShieldRuntime::initialize(None);
+    let now = 1_760_000_000u64;
+    let nonce = 0xABCD_EF01_2345_6789u64;
+    let clean_proof = rt.attest_execution(1, 1, now, now + 900, nonce).unwrap();
+    let bad_proof = rt.attest_execution(0, 1, now, now + 900, nonce).unwrap();
+    assert!(clean_proof.is_clean());
+    assert!(!bad_proof.is_clean());
+
+    let mut acc = 0u64;
+    rt.probe_integrity_poison(&mut acc);
+    assert_eq!(acc, 0);
+
+    let domain = b"kiwi-shield-v2-vault-share";
+    let expected_prog = rt.policy_program_digest();
+    let expected_ctx = rt.build_execution_context(nonce);
+    let plain_secret = *blake3::hash(b"top-secret-v2-material").as_bytes();
+    let sealed_secret =
+        clean_proof.seal_secret_to_proof(&plain_secret, domain, &expected_prog, &expected_ctx);
+
+    let k_clean = rt.derive_attested_release_key(&clean_proof, domain, nonce, acc);
+    let unsealed_clean =
+        rt.unseal_attested_secret(&clean_proof, &sealed_secret, domain, nonce, acc);
+    assert_eq!(*unsealed_clean, plain_secret);
+
+    let poisoned_acc = 1u64;
+    let k_poisoned_acc = rt.derive_attested_release_key(&clean_proof, domain, nonce, poisoned_acc);
+    let unsealed_poisoned_acc =
+        rt.unseal_attested_secret(&clean_proof, &sealed_secret, domain, nonce, poisoned_acc);
+    assert_ne!(*k_poisoned_acc, *k_clean);
+    assert_ne!(*unsealed_poisoned_acc, plain_secret);
+
+    let unsealed_bad_proof =
+        rt.unseal_attested_secret(&bad_proof, &sealed_secret, domain, nonce, 0);
+    assert_ne!(*unsealed_bad_proof, plain_secret);
+
+    let wb_a = kiwi_shield::shield_gen::derive_vm_attest_key(0x1111, b"ctx-a");
+    let wb_b = kiwi_shield::shield_gen::derive_vm_attest_key(0x2222, b"ctx-a");
+    let wb_c = kiwi_shield::shield_gen::derive_vm_attest_key(0x1111, b"ctx-b");
+    assert_ne!(*wb_a, *wb_b);
+    assert_ne!(*wb_a, *wb_c);
+    assert_eq!(
+        *wb_a,
+        *kiwi_shield::shield_gen::derive_vm_attest_key(0x1111, b"ctx-a")
+    );
+}

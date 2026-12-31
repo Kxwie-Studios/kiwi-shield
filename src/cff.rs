@@ -1,45 +1,89 @@
 use crate::shield_gen::{
-    CFF_MASK_ROT, CFF_MUL_A, CFF_MUL_B, CFF_NOISE_MUL, CFF_PRED_VARIANT, CFF_WEYL, SHIELD_CFF_SALT,
+    CFF_MASK_ROT, CFF_MUL_A, CFF_MUL_B, CFF_NIB_MA, CFF_NIB_MB, CFF_NOISE_MUL, CFF_PA0, CFF_PA1,
+    CFF_PA2, CFF_PA3, CFF_PB0, CFF_PB1, CFF_PB2, CFF_PB3, CFF_PRED_VARIANT, CFF_SBOX_A, CFF_SBOX_B,
+    CFF_WEYL, SHIELD_CFF_SALT,
 };
+
+#[inline(always)]
+fn eval_poly_a(z: u64) -> u64 {
+    core::hint::black_box(CFF_PA0.wrapping_add(z.wrapping_mul(
+        CFF_PA1.wrapping_add(z.wrapping_mul(CFF_PA2.wrapping_add(z.wrapping_mul(CFF_PA3)))),
+    )))
+}
+
+#[inline(always)]
+fn eval_poly_b(z: u64) -> u64 {
+    let z2 = core::hint::black_box(z.wrapping_mul(z));
+    let z3 = core::hint::black_box(z2.wrapping_mul(z));
+    core::hint::black_box(
+        CFF_PB0
+            .wrapping_add(CFF_PB1.wrapping_mul(z))
+            .wrapping_add(CFF_PB2.wrapping_mul(z2))
+            .wrapping_add(CFF_PB3.wrapping_mul(z3)),
+    )
+}
+
+#[inline(always)]
+fn bij_feistel(z: u64, m1: u64, m2: u64) -> u64 {
+    let mut w = z.wrapping_mul(m1 | 1).wrapping_add(CFF_WEYL);
+    w ^= w >> 23;
+    let mut lo = w as u32;
+    let mut hi = (w >> 32) as u32;
+    lo ^= hi
+        .wrapping_mul((m1 as u32) | 1)
+        .rotate_left(11)
+        .wrapping_add(hi >> 9);
+    hi ^= lo
+        .wrapping_mul((m2 as u32) | 1)
+        .rotate_left(17)
+        .wrapping_add(lo >> 13);
+    lo ^= hi
+        .wrapping_mul(((m1 ^ m2) as u32) | 1)
+        .rotate_left(7)
+        .wrapping_add(hi >> 11);
+    ((lo as u64) | ((hi as u64) << 32)).wrapping_mul(m2 | 1)
+}
 
 #[inline(always)]
 pub fn opaque_always_true(x: u64) -> bool {
     let v = core::hint::black_box(x ^ SHIELD_CFF_SALT);
     let ok = match CFF_PRED_VARIANT {
         0 => {
-            let even_prod = (v.wrapping_mul(v.wrapping_add(1)) & 1) == 0;
-            let lhs = v.wrapping_mul(v) & 7;
-            let y = v.rotate_left(13);
-            let rhs = y.wrapping_mul(y).wrapping_mul(7).wrapping_sub(1) & 7;
-            let quad4 = v
-                .wrapping_mul(v.wrapping_add(1))
-                .wrapping_mul(v.wrapping_add(2))
-                .wrapping_mul(v.wrapping_add(3));
-            even_prod && (lhs != rhs) && ((quad4 & 7) == 0)
+            let pa = eval_poly_a(v);
+            let pb = eval_poly_b(v);
+            bij_feistel(pa, CFF_MUL_A, CFF_MUL_B) != bij_feistel(pb, CFF_MUL_A, CFF_MUL_B)
         }
         1 => {
-            let odd = v | 1;
-            let sq_ok = (odd.wrapping_mul(odd) & 7) == 1;
-            let quad = v
-                .wrapping_mul(v.wrapping_add(1))
-                .wrapping_mul(v.wrapping_add(2))
-                .wrapping_mul(v.wrapping_add(3));
-            sq_ok && ((quad & 7) == 0)
+            let p = eval_poly_a(v);
+            let mut lhs = 0u64;
+            let mut rhs = 0u64;
+            let mut n = 0u32;
+            while n < 16 {
+                let nib = ((p >> (n * 4)) & 0x0F) as usize;
+                let va = (core::hint::black_box(CFF_SBOX_A[nib]) ^ CFF_NIB_MA) as u64;
+                let vb = (core::hint::black_box(CFF_SBOX_B[nib]) ^ CFF_NIB_MB) as u64;
+                lhs |= va << (n * 4);
+                rhs |= vb << (n * 4);
+                n += 1;
+            }
+            (lhs ^ CFF_WEYL).wrapping_mul(CFF_MUL_A) != (rhs ^ CFF_WEYL).wrapping_mul(CFF_MUL_A)
         }
         2 => {
-            let odd_poly = (v.wrapping_mul(v).wrapping_add(v).wrapping_add(1) & 1) == 1;
-            let sq4 = v.wrapping_mul(v) & 3;
-            let mba_eq = ((v ^ (v.rotate_left(5)))
-                .wrapping_add(2u64.wrapping_mul(v & (v.rotate_left(5)))))
-                == v.wrapping_add(v.rotate_left(5));
-            odd_poly && sq4 != 2 && sq4 != 3 && mba_eq
+            let pa = eval_poly_a(v);
+            let pb = eval_poly_b(v);
+            let fa = (pa ^ (pa >> 27))
+                .wrapping_mul(CFF_NOISE_MUL | 1)
+                .rotate_left(19);
+            let fb = (pb ^ (pb >> 27))
+                .wrapping_mul(CFF_NOISE_MUL | 1)
+                .rotate_left(19);
+            fa != fb
         }
         _ => {
-            let lhs = v.wrapping_mul(v) & 7;
-            let y = v.rotate_right(19);
-            let rhs = y.wrapping_mul(y).wrapping_mul(7).wrapping_sub(1) & 7;
-            let odd = v | 1;
-            (lhs != rhs) && ((odd.wrapping_mul(odd) & 7) == 1)
+            let w = bij_feistel(v, CFF_NOISE_MUL, CFF_MUL_A);
+            let pa = eval_poly_a(w);
+            let pb = eval_poly_b(w);
+            bij_feistel(pa, CFF_MUL_B, CFF_NOISE_MUL) != bij_feistel(pb, CFF_MUL_B, CFF_NOISE_MUL)
         }
     };
     core::hint::black_box(ok)

@@ -221,6 +221,10 @@ mod imp {
         resolve_table().is_some_and(|t| t.ssn_qip.is_some() && t.ssn_sit.is_some())
     }
 
+    pub fn indirect_syscall_stub_addr() -> usize {
+        kiwi_indirect_syscall as *const () as usize
+    }
+
     pub unsafe fn indirect_nt_query_information_process(
         process_handle: *mut c_void,
         info_class: u32,
@@ -290,7 +294,7 @@ mod imp {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use imp::{
     indirect_nt_query_information_process, indirect_nt_query_information_thread,
-    indirect_nt_set_information_thread, is_available,
+    indirect_nt_set_information_thread, indirect_syscall_stub_addr, is_available,
 };
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
