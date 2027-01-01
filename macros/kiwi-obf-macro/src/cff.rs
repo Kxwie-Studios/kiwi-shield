@@ -220,9 +220,9 @@ impl LaneCipher {
                 let __poly: u64 = __lin.wrapping_add((#f22 as u64).wrapping_mul(__sq));
                 (__poly ^ (__poly >> 35)) ^ __t.wrapping_mul(#sm2 as u64).rotate_right(13)
             }
-            #[inline(always)]
-            fn __kw_step(__target: u64, __s0: u64, __s1: u64, __rt: u64, __salt: u64) -> (u64, u64) {
-                let __in1: u64 = __s1 ^ __s0.rotate_left(#r1) ^ __rt ^ __salt;
+            #[inline(never)]
+            fn __kw_step(__st: &mut [u64; 2], __target: u64, __rt_salted: u64) -> u64 {
+                let __in1: u64 = __st[1] ^ __st[0].rotate_left(#r1) ^ __rt_salted;
                 let __m1: u64 = __in1 ^ (__in1 >> 33);
                 let __qlin: u64 = (#q0 as u64).wrapping_add((#q1 as u64).wrapping_mul(__m1));
                 let __qsq: u64 = ::core::hint::black_box(__m1.wrapping_mul(__m1));
@@ -231,14 +231,16 @@ impl LaneCipher {
                 let __l1: u64 = __target.wrapping_add(__kw_f1(__n1));
                 let __r_out: u64 = __n1 ^ __kw_f2(__l1);
                 let __l_out: u64 = __kw_p_enc(__l1 ^ __r_out.rotate_left(#r2));
-                (::core::hint::black_box(__l_out), ::core::hint::black_box(__r_out))
+                __st[1] = ::core::hint::black_box(__r_out);
+                ::core::hint::black_box(__l_out)
             }
-            #[inline(always)]
-            fn __kw_decode(__s0: u64, __s1: u64) -> (u64, u64) {
-                let __l1: u64 = __kw_p_dec(__s0) ^ __s1.rotate_left(#r2);
-                let __n1: u64 = __s1 ^ __kw_f2(__l1);
+            #[inline(never)]
+            fn __kw_decode(__st: &mut [u64; 2]) -> u64 {
+                let __l1: u64 = __kw_p_dec(__st[0]) ^ __st[1].rotate_left(#r2);
+                let __n1: u64 = __st[1] ^ __kw_f2(__l1);
                 let __cur: u64 = __l1.wrapping_sub(__kw_f1(__n1));
-                (::core::hint::black_box(__cur), ::core::hint::black_box(__n1))
+                __st[1] = ::core::hint::black_box(__n1);
+                ::core::hint::black_box(__cur)
             }
         }
     }
@@ -3004,14 +3006,13 @@ fn emit_step_transition(target: u64, rng: &mut MacroRng) -> TokenStream2 {
     let target_toks = emit_split_u64(target, rng);
     let salt = rng.next_u64();
     quote! {
-        let (__kw_ns0, __kw_ns1) = __kw_step(#target_toks, __kw_s0, __kw_s1, __kw_rt, #salt as u64);
-        __kw_s0 = __kw_ns0;
-        __kw_s1 = __kw_ns1;
+        let __kw_n0: u64 = __kw_step(&mut __kw_st, #target_toks, __kw_rt ^ (#salt as u64));
+        __kw_st[0] = __kw_n0;
     }
 }
 
 fn emit_opaque_transition(next_state: u64, decoy_target: u64, rng: &mut MacroRng) -> TokenStream2 {
-    let pred = emit_opaque_true(quote! { __kw_s0 ^ __kw_s1 ^ __kw_cur ^ __kw_rt }, rng);
+    let pred = emit_opaque_true(quote! { __kw_st[0] ^ __kw_st[1] ^ __kw_cur ^ __kw_rt }, rng);
     let true_step = emit_step_transition(next_state, rng);
     let false_step = emit_step_transition(decoy_target, rng);
     quote! {
@@ -3081,34 +3082,6 @@ fn interleave_ordered_and_shuffled(
         }
     }
     combined
-}
-
-fn emit_flat_match_dispatch(
-    ordered_arms: Vec<(u64, TokenStream2)>,
-    shuffled_arms: Vec<(u64, TokenStream2)>,
-    default_decoy: u64,
-    rng: &mut MacroRng,
-) -> TokenStream2 {
-    let combined = interleave_ordered_and_shuffled(ordered_arms, shuffled_arms, rng);
-    let match_arms: Vec<TokenStream2> = combined
-        .into_iter()
-        .map(|(st, body)| {
-            quote! {
-                #st => {
-                    #body
-                }
-            }
-        })
-        .collect();
-    let fb = emit_step_transition(default_decoy, rng);
-    quote! {
-        match __kw_cur {
-            #(#match_arms)*
-            _ => {
-                #fb
-            }
-        }
-    }
 }
 
 fn emit_nested_heavy_dispatch(
@@ -3249,15 +3222,15 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut used_states: Vec<u64> = Vec::with_capacity(64);
     let num_pre = match level {
         ObfLevel::Standard => 2usize,
-        ObfLevel::Heavy => 4usize,
+        ObfLevel::Heavy => 3usize,
     };
     let num_post = match level {
         ObfLevel::Standard => 2usize,
-        ObfLevel::Heavy => 3usize,
+        ObfLevel::Heavy => 2usize,
     };
     let num_decoys = match level {
         ObfLevel::Standard => 4usize,
-        ObfLevel::Heavy => 8usize,
+        ObfLevel::Heavy => 6usize,
     };
 
     let outer_mul = rng.next_odd_u64();
@@ -3270,11 +3243,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
     let post_states: Vec<u64> = (0..num_post)
         .map(|_| rng.next_unique_state(&mut used_states))
         .collect();
-    let s_done = if level == ObfLevel::Heavy {
-        next_bucketed_state(&mut rng, &mut used_states, outer_mul, outer_xor, 3)
-    } else {
-        rng.next_unique_state(&mut used_states)
-    };
+    let s_done = next_bucketed_state(&mut rng, &mut used_states, outer_mul, outer_xor, 3);
     let decoys: Vec<u64> = (0..num_decoys)
         .map(|_| rng.next_unique_state(&mut used_states))
         .collect();
@@ -3304,12 +3273,8 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
         let total_nodes = plan.nodes.len();
         let node_states: Vec<u64> = (0..total_nodes)
             .map(|idx| {
-                if level == ObfLevel::Heavy {
-                    let b = (idx * 4) / total_nodes.max(1);
-                    next_bucketed_state(&mut rng, &mut used_states, outer_mul, outer_xor, b.min(3))
-                } else {
-                    rng.next_unique_state(&mut used_states)
-                }
+                let b = (idx * 4) / total_nodes.max(1);
+                next_bucketed_state(&mut rng, &mut used_states, outer_mul, outer_xor, b.min(3))
             })
             .collect();
         let first_body_state = node_states[plan.entry_node];
@@ -3328,7 +3293,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 slot_decls.push(quote! {
                     #[allow(unused_variables, unused_assignments, unused_mut)]
-                    let mut #slot = ::core::option::Option::None;
+                    let mut #slot = ::core::hint::black_box(::core::option::Option::None);
                 });
             }
         }
@@ -3336,7 +3301,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
         if plan.has_normal_return {
             slot_decls.push(quote! {
                 #[allow(unused_variables, unused_assignments, unused_mut)]
-                let mut __kw_ret_slot = ::core::option::Option::None;
+                let mut __kw_ret_slot = ::core::hint::black_box(::core::option::Option::None);
             });
         }
 
@@ -3410,9 +3375,12 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                     let trans_t = emit_opaque_transition(then_st, d_t, &mut rng);
                     let trans_f = emit_opaque_transition(else_st, d_f, &mut rng);
                     quote! {
-                        #(#take_toks)*
-                        let __kw_cond: bool = #cond_toks;
-                        #(#put_back_toks)*
+                        let __kw_cond: bool = {
+                            #(#take_toks)*
+                            let __kw_c: bool = #cond_toks;
+                            #(#put_back_toks)*
+                            __kw_c
+                        };
                         if __kw_cond {
                             #trans_t
                         } else {
@@ -3436,14 +3404,19 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                     let d = decoys[(rng.next_u64() as usize) % decoys.len()];
                     let trans = emit_opaque_transition(post_states[0], d, &mut rng);
                     quote! {
-                        #(#take_toks)*
-                        let __kw_val = {
-                            #(#pref)*
-                            #tail_toks
-                        };
+                        {
+                            #(#take_toks)*
+                            let __kw_val = {
+                                #(#pref)*
+                                #tail_toks
+                            };
+                            #[allow(unreachable_code)]
+                            {
+                                __kw_ret_slot = ::core::option::Option::Some(__kw_val);
+                            }
+                        }
                         #[allow(unreachable_code)]
                         {
-                            __kw_ret_slot = ::core::option::Option::Some(__kw_val);
                             #trans
                         }
                     }
@@ -3475,13 +3448,18 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                     let d = decoys[(rng.next_u64() as usize) % decoys.len()];
                     let trans = emit_opaque_transition(post_states[0], d, &mut rng);
                     quote! {
-                        #(#take_toks)*
-                        let __kw_val = {
-                            #(#body_stmts)*
-                        };
+                        {
+                            #(#take_toks)*
+                            let __kw_val = {
+                                #(#body_stmts)*
+                            };
+                            #[allow(unreachable_code)]
+                            {
+                                __kw_ret_slot = ::core::option::Option::Some(__kw_val);
+                            }
+                        }
                         #[allow(unreachable_code)]
                         {
-                            __kw_ret_slot = ::core::option::Option::Some(__kw_val);
                             #trans
                         }
                     }
@@ -3579,15 +3557,22 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                         }
                     };
 
-                    let tail_toks = match term {
+                    match term {
                         CfgTerm::Goto(target_node) => {
                             let target_st = node_states[target_node];
                             let d = decoys[(rng.next_u64() as usize) % decoys.len()];
                             let trans = emit_opaque_transition(target_st, d, &mut rng);
                             quote! {
+                                {
+                                    #(#take_toks)*
+                                    #exec_toks
+                                    #[allow(unreachable_code)]
+                                    {
+                                        #(#put_back_toks)*
+                                    }
+                                }
                                 #[allow(unreachable_code)]
                                 {
-                                    #(#put_back_toks)*
                                     #trans
                                 }
                             }
@@ -3596,21 +3581,25 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                             let d = decoys[(rng.next_u64() as usize) % decoys.len()];
                             let trans = emit_opaque_transition(post_states[0], d, &mut rng);
                             quote! {
+                                {
+                                    #(#take_toks)*
+                                    #exec_toks
+                                    #[allow(unreachable_code)]
+                                    {
+                                        __kw_ret_slot = ::core::option::Option::Some(());
+                                    }
+                                }
                                 #[allow(unreachable_code)]
                                 {
-                                    __kw_ret_slot = ::core::option::Option::Some(());
                                     #trans
                                 }
                             }
                         }
-                        CfgTerm::Diverge => quote! {},
+                        CfgTerm::Diverge => quote! {
+                            #(#take_toks)*
+                            #exec_toks
+                        },
                         CfgTerm::Branch { .. } | CfgTerm::ReturnVal => unreachable!(),
-                    };
-
-                    quote! {
-                        #(#take_toks)*
-                        #exec_toks
-                        #tail_toks
                     }
                 }
             };
@@ -3635,7 +3624,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                 s_done,
                 quote! {
                     if let ::core::option::Option::Some(__kw_v) = __kw_ret_slot.take() {
-                        ::core::hint::black_box(__kw_s0 ^ __kw_s1 ^ __kw_rt);
+                        ::core::hint::black_box(__kw_st[0] ^ __kw_st[1] ^ __kw_rt);
                         break '__kw_disp __kw_v;
                     } else {
                         #done_fallback
@@ -3665,7 +3654,7 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let __kw_val = #orig_block;
                 #[allow(unreachable_code)]
                 {
-                    ::core::hint::black_box(__kw_s0 ^ __kw_s1 ^ __kw_rt);
+                    ::core::hint::black_box(__kw_st[0] ^ __kw_st[1] ^ __kw_rt);
                     break '__kw_disp __kw_val;
                 }
             },
@@ -3674,27 +3663,20 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     shuffled_arms.extend(emit_decoy_arms(&decoys, &mut rng));
 
-    let dispatch = match level {
-        ObfLevel::Standard => {
-            emit_flat_match_dispatch(ordered_arms, shuffled_arms, decoys[0], &mut rng)
-        }
-        ObfLevel::Heavy => {
-            let mut btags = [0u64; 4];
-            let mut used_b: Vec<u64> = Vec::with_capacity(4);
-            for slot in &mut btags {
-                *slot = rng.next_unique_state(&mut used_b);
-            }
-            emit_nested_heavy_dispatch(
-                ordered_arms,
-                shuffled_arms,
-                decoys[0],
-                outer_mul,
-                outer_xor,
-                btags,
-                &mut rng,
-            )
-        }
-    };
+    let mut btags = [0u64; 4];
+    let mut used_b: Vec<u64> = Vec::with_capacity(4);
+    for slot in &mut btags {
+        *slot = rng.next_unique_state(&mut used_b);
+    }
+    let dispatch = emit_nested_heavy_dispatch(
+        ordered_arms,
+        shuffled_arms,
+        decoys[0],
+        outer_mul,
+        outer_xor,
+        btags,
+        &mut rng,
+    );
 
     let init_target_toks = emit_split_u64(s_init, &mut rng);
     let init_s0_toks = emit_split_u64(init_s0_seed, &mut rng);
@@ -3714,20 +3696,17 @@ pub fn expand_kiwi_obf(attr: TokenStream, item: TokenStream) -> TokenStream {
             );
             #input_mix_toks
             __kw_rt = ::core::hint::black_box(__kw_rt);
-            let (__kw_i0, __kw_i1) = __kw_step(
-                #init_target_toks,
-                #init_s0_toks,
-                #init_s1_toks,
-                __kw_rt,
-                #init_step_salt as u64
-            );
-            let mut __kw_s0: u64 = __kw_i0;
-            let mut __kw_s1: u64 = __kw_i1;
             #(#slot_decls)*
+            let mut __kw_st: [u64; 2] = [#init_s0_toks, #init_s1_toks];
+            let __kw_n0: u64 = __kw_step(
+                &mut __kw_st,
+                #init_target_toks,
+                __kw_rt ^ (#init_step_salt as u64)
+            );
+            __kw_st[0] = __kw_n0;
 
             '__kw_disp: loop {
-                let (__kw_cur, __kw_s1_rec) = __kw_decode(__kw_s0, __kw_s1);
-                __kw_s1 = __kw_s1_rec;
+                let __kw_cur: u64 = __kw_decode(&mut __kw_st);
                 #dispatch
             }
         }

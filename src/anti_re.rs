@@ -3,6 +3,7 @@ pub const FLAG_INSTRUMENTATION_CB: u64 = 1 << 26;
 pub const FLAG_UNBACKED_EXEC_THREAD: u64 = 1 << 27;
 pub const FLAG_PAGE_GUARD_TRAP: u64 = 1 << 28;
 pub const FLAG_CRITICAL_FN_HOOKED: u64 = 1 << 29;
+pub const FLAG_UNBACKED_CALL_STACK: u64 = 1 << 36;
 
 pub fn compute_multi_window_body_digest(body: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -872,6 +873,53 @@ unsafe fn probe_instrumentation_callback() -> bool {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn probe_unbacked_call_stack() -> bool {
+    use core::ffi::c_void;
+    use windows::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE,
+    };
+
+    type RtlCaptureStackBackTraceFn =
+        unsafe extern "system" fn(u32, u32, *mut *mut c_void, *mut u32) -> u16;
+    let raw = crate::api_resolver::resolve_export_by_hash(
+        crate::mod_hash!("ntdll.dll"),
+        crate::api_hash!("RtlCaptureStackBackTrace"),
+    )
+    .or_else(|| {
+        crate::api_resolver::resolve_export_by_hash(
+            crate::mod_hash!("kernel32.dll"),
+            crate::api_hash!("RtlCaptureStackBackTrace"),
+        )
+    });
+    let Some(raw_fn) = raw else {
+        return false;
+    };
+    let capture: RtlCaptureStackBackTraceFn = core::mem::transmute(raw_fn);
+    let mut frames: [*mut c_void; 16] = [core::ptr::null_mut(); 16];
+    let count = capture(
+        0,
+        frames.len() as u32,
+        frames.as_mut_ptr(),
+        core::ptr::null_mut(),
+    ) as usize;
+    for &addr in frames.iter().take(count) {
+        if addr.is_null() {
+            continue;
+        }
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let sz = VirtualQuery(
+            Some(addr as *const c_void),
+            &mut mbi,
+            core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if sz == 0 || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[kiwi_obf_macro::kiwi_obf]
 pub fn probe_re_environment() -> u64 {
     use core::ffi::c_void;
@@ -888,6 +936,10 @@ pub fn probe_re_environment() -> u64 {
 
         if probe_instrumentation_callback() {
             mask |= FLAG_INSTRUMENTATION_CB;
+        }
+
+        if probe_unbacked_call_stack() {
+            mask |= FLAG_UNBACKED_CALL_STACK;
         }
 
         type NtQuerySystemInfoFn =
@@ -1031,6 +1083,7 @@ mod tests {
         register_critical_fn_baselines();
         assert_eq!(probe_re_environment(), 0);
         assert!(unsafe { !probe_instrumentation_callback() });
+        assert!(unsafe { !probe_unbacked_call_stack() });
 
         let (own_start, own_end) = unsafe { crate::api_resolver::own_code_bounds().unwrap() };
         let baselines = CRITICAL_FN_BASELINES.get().expect("baselines registered");

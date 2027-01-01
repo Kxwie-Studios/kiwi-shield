@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.4.0
+
+### Added
+- **Unbacked call-stack frame probe (`src/anti_re.rs`, `src/lib.rs`)**: Added `FLAG_UNBACKED_CALL_STACK` (`1 << 36`, compact code `f36`) using PEB-resolved `RtlCaptureStackBackTrace` and `VirtualQuery` (`MEM_COMMIT` + `MEM_IMAGE`) validation inside `probe_re_environment`, catching manual-mapped or shellcode-invoked callers without touching the IAT.
+
+### Changed
+- **4-bucket nested CFF dispatch with `#[inline(never)]` step/decode helpers (`kiwi-obf-macro`)**: Switched `Standard` flattening to the 4-bucket `emit_nested_heavy_dispatch` dispatcher with monotonic bucket assignment (removing dead `emit_flat_match_dispatch`), moved `black_box(Option::None)` slot declarations ahead of `__kw_st` initialization, and wrapped arm bodies in an inner block scope before state transitions so drops run prior to `__kw_step`. Brings static CFF transition recovery down to `0%` across `#[kiwi_obf]`, `#[kiwi_obf(heavy)]`, and `kw_rust_secret_check` while keeping `#[kiwi_obf(heavy)]` at `~31 KB` (`896 ns` mean, `0/110` Z3 cracks, `0/68` SiMBA2/3/4 collapses).
+- **Updated `kiwi-vm` dependency to `v2.4.0`**: Synced `Cargo.lock` to `kiwi-vm` v2.4.0 (structured `PolicyBuilder` frontend and `SealedPayload` helpers) alongside verified live Win32 `DEBUG_ONLY_THIS_PROCESS` detection (`key_diverged=true`) and 4/4 live 1-byte sealed PE v2 tamper detection.
+
 ## v2.3.0
 
 ### Changed

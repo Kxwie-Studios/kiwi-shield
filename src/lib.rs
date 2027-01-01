@@ -399,7 +399,8 @@ pub fn classify_tamper_mask(mask: u64) -> &'static str {
         | anti_re::FLAG_KERNEL_DEBUGGER
         | anti_re::FLAG_INSTRUMENTATION_CB
         | anti_re::FLAG_UNBACKED_EXEC_THREAD
-        | anti_re::FLAG_PAGE_GUARD_TRAP;
+        | anti_re::FLAG_PAGE_GUARD_TRAP
+        | anti_re::FLAG_UNBACKED_CALL_STACK;
 
     if (mask & PE_OR_VAULT_MASK) != 0 {
         "PE_OR_VAULT_TAMPER"
@@ -446,6 +447,7 @@ pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
         (anti_re::FLAG_UNBACKED_EXEC_THREAD, "UNBACKED_EXEC_THREAD"),
         (anti_re::FLAG_PAGE_GUARD_TRAP, "PAGE_GUARD_TRAP"),
         (anti_re::FLAG_CRITICAL_FN_HOOKED, "CRITICAL_FN_HOOKED"),
+        (anti_re::FLAG_UNBACKED_CALL_STACK, "UNBACKED_CALL_STACK"),
         (FLAG_MONITOR_PROCESS, "MONITOR_PROCESS"),
         (FLAG_MONITOR_WINDOW, "MONITOR_WINDOW"),
         (FLAG_MONITOR_DRIVER, "MONITOR_DRIVER"),
@@ -500,6 +502,7 @@ pub fn decode_tamper_flags(mask: u64) -> Vec<&'static str> {
         (FLAG_MONITOR_ETW_REGISTRY, "f33"),
         (FLAG_MONITOR_API_HOOK, "f34"),
         (FLAG_MONITOR_DOS_DEVICE, "f35"),
+        (anti_re::FLAG_UNBACKED_CALL_STACK, "f36"),
     ];
     let mut out = Vec::new();
     for &(bit, code) in COMPACT {
